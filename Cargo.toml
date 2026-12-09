@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38.0"
+# Renderers: wgpu (DirectX 12/Vulkan) for Windows 10/11, OpenGL (glow) always, which is all the
+# Windows 7 build uses (`--no-default-features`, see COMPILAR-WINDOWS-7.bat).
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
 egui_extras = { version = "0.38", features = ["svg", "image"] }
 png = "0.18.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -15,6 +17,13 @@ rfd = "0.18.0"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] }
 sha2 = "0.11.3"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[features]
+default = ["wgpu"]
+wgpu = ["eframe/wgpu"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["x11", "wayland"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"

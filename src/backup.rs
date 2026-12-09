@@ -239,14 +239,20 @@ fn install_rclone() -> Result<(), String> {
     let plat = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "windows-amd64",
         ("windows", "aarch64") => "windows-arm64",
+        ("windows", "x86") => "windows-386",
         ("macos", "aarch64") => "osx-arm64",
         ("macos", _) => "osx-amd64",
         ("linux", "aarch64") => "linux-arm64",
         _ => "linux-amd64",
     };
     let a = super::usb::agent();
-    let ver = super::usb::get_text(&a, "https://downloads.rclone.org/version.txt")?;
-    let ver = ver.split_whitespace().last().filter(|v| v.starts_with('v')).ok_or("Resposta inesperada do site do rclone")?.to_string();
+    // rclone 1.64+ is built with Go 1.21, which no longer runs on Windows 7: use the last one that does.
+    let ver = if super::is_win7() {
+        "v1.63.1".to_string()
+    } else {
+        let ver = super::usb::get_text(&a, "https://downloads.rclone.org/version.txt")?;
+        ver.split_whitespace().last().filter(|v| v.starts_with('v')).ok_or("Resposta inesperada do site do rclone")?.to_string()
+    };
     let name = format!("rclone-{ver}-{plat}.zip");
     let sums = super::usb::get_text(&a, &format!("https://downloads.rclone.org/{ver}/SHA256SUMS"))?;
     let want = sums.lines().find(|l| l.ends_with(&name)).and_then(|l| l.split_whitespace().next()).ok_or("O rclone não publicou o código de conferência")?.to_lowercase();
@@ -316,8 +322,10 @@ fn free_auth_port() -> Option<String> {
     let mut other = None;
     #[cfg(windows)]
     {
+        // netstat instead of Get-NetTCPConnection, which Windows 7 doesn't have. A listener's remote
+        // address is 0.0.0.0:0 (the state word is translated, e.g. ESCUTANDO, so it isn't matched).
         let ps = format!(
-            "Get-NetTCPConnection -LocalPort {AUTH_PORT} -State Listen -ErrorAction SilentlyContinue | ForEach-Object {{ $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'rclone') {{ Stop-Process -Id $p.Id -Force }} elseif ($p) {{ \"BUSY|$($p.ProcessName)\" }} }}"
+            "netstat -ano -p TCP | Where-Object {{ $_ -match ':{AUTH_PORT}\\s+0\\.0\\.0\\.0:0\\s+\\S+\\s+(\\d+)' }} | ForEach-Object {{ $p = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'rclone') {{ Stop-Process -Id $p.Id -Force }} elseif ($p) {{ \"BUSY|$($p.ProcessName)\" }} }}"
         );
         other = super::run_ps(&ps).and_then(|o| o.lines().find_map(|l| l.trim().strip_prefix("BUSY|").map(String::from)));
     }

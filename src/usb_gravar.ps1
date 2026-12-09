@@ -4,6 +4,24 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function Say($s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 try {
+    if (-not (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+        # Windows 7: no Storage cmdlets and no ISO mounting, so only hybrid (Linux) ISOs are written,
+        # byte by byte by the program, after diskpart erases the drive.
+        $d = Get-WmiObject Win32_DiskDrive -Filter "Index=$Disk"
+        $sys = @(foreach ($p in $d.GetRelated('Win32_DiskPartition')) { $p.GetRelated('Win32_LogicalDisk') }) | Where-Object { $_.DeviceID -eq $env:SystemDrive }
+        if (-not $d -or $d.InterfaceType -ne 'USB' -or $sys -or [int64]$d.Size -ne $Size) {
+            throw 'O pendrive selecionado mudou ou não é removível. Atualize a lista e tente de novo.'
+        }
+        Say 'STEP|1'
+        Say 'Apagando o pendrive...'
+        $dp = Join-Path $env:TEMP 'jl2-diskpart.txt'
+        Set-Content -Path $dp -Value "select disk $Disk`r`nclean`r`nrescan`r`nexit" -Encoding ASCII
+        $o = & { $ErrorActionPreference = "Continue"; diskpart /s $dp 2>&1 }
+        Remove-Item $dp -ErrorAction SilentlyContinue
+        if ($LASTEXITCODE -ne 0) { throw "O diskpart não conseguiu apagar o pendrive ($LASTEXITCODE): $(($o | Select-Object -Last 3) -join ' ')" }
+        Say 'MODE|DD'
+        exit 0
+    }
     # Re-check right before erasing: same disk, still USB, never the Windows disk.
     $d = Get-Disk -Number $Disk
     if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem -or [int64]$d.Size -ne $Size) {

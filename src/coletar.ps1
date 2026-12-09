@@ -84,6 +84,20 @@ Sec 'Placa-mãe' @(
 )
 
 $i = 0
+if (-not (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
+    # Windows 7: no Storage cmdlets; WMI has the model, size and connection (SSD vs HD only from the name).
+    foreach ($d in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
+        $i++
+        Sec ('Disco {0}' -f $i) @(
+            KV 'Modelo' $d.Model
+            KV 'Tipo' $(if ($d.Model -match 'SSD|NVMe|Solid') { 'SSD' } else { 'Não informado' })
+            KV 'Capacidade' (GB $d.Size)
+            KV 'Conexão' $d.InterfaceType
+            KV 'Saúde' $(if ($d.Status -eq 'OK') { 'Boa' } elseif ($d.Status -eq 'Pred Fail') { 'Ruim' } else { $d.Status })
+            KV 'Nº de série' "$($d.SerialNumber)".Trim()
+        )
+    }
+}
 foreach ($d in Get-PhysicalDisk | Sort-Object { [int]$_.DeviceId }) {
     $i++
     $bus = [string]$d.BusType

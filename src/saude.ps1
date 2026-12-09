@@ -114,6 +114,12 @@ foreach ($v in @(Get-Volume | Where-Object { $_.DriveLetter -and $_.FileSystem -
     }
     $vol += KV ('Unidade {0}:' -f $v.DriveLetter) $txt
 }
+if (-not (Get-Command Get-Volume -ErrorAction SilentlyContinue)) {
+    # Windows 7 has no online scan (Repair-Volume): report the "needs chkdsk" flag Windows keeps per volume.
+    foreach ($v in @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' | Where-Object { $_.DriveLetter -and $_.FileSystem -eq 'NTFS' } | Sort-Object DriveLetter)) {
+        $vol += KV ('Unidade {0}' -f $v.DriveLetter) $(if ($v.DirtyBitSet) { 'Atenção - o Windows marcou para verificação, rode "chkdsk /f"' } else { 'Boa - nenhum problema marcado pelo Windows' })
+    }
+}
 Sec 'Verificação do sistema de arquivos' $vol
 
 ConvertTo-Json -InputObject ([ordered]@{ admin = $admin; s = @($S) }) -Depth 7 -Compress

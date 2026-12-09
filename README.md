@@ -75,7 +75,17 @@ Quem já tem o Rust instalado pode compilar direto:
 cargo build --release
 ```
 
-## Uso
+### Versão para Windows 7
+
+1. Num PC com **Windows 10 ou 11**, dê dois cliques em **`COMPILAR-WINDOWS-7.bat`**. Ele usa a versão *nightly* do Rust, a única que ainda gera programas para o Windows 7.
+2. Saem dois arquivos, **`Ficha Tecnica - Windows 7 (64 bits).exe`** e **`(32 bits).exe`**. Copie o certo para o PC com Windows 7.
+3. No Windows 7 precisam estar instalados o **Service Pack 1**, o **.NET Framework 4.5.2** ou mais novo e o **Windows Management Framework 5.1**. Se faltar o WMF 5.1, o programa mostra o aviso com o link. O driver de vídeo também precisa estar instalado, porque a tela usa OpenGL.
+
+O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
+- **Discos:** o tipo SSD/HD só é deduzido pelo nome do modelo. A verificação do sistema de arquivos mostra apenas se o Windows marcou a unidade para `chkdsk`.
+- **Pendrive bootável:** grava somente ISOs do Linux. Pendrive de instalação do Windows só pode ser feito no Windows 10/11.
+- **Backup na nuvem:** usa o rclone 1.63.1, a última versão que roda no Windows 7. Sites que exigem criptografia mais nova podem recusar a conexão do Windows 7.
+
 
 - Ao abrir, o Windows pede **permissão de administrador**. Ela é necessária para ler os contadores dos discos e os sensores de temperatura.
 - Se o teste de desempenho não mostrar a temperatura, clique em **"Instalar leitor de temperatura"**. Isso instala o LibreHardwareMonitor (gratuito) e precisa de internet uma única vez.

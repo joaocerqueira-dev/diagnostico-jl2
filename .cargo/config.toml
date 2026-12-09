@@ -1,3 +1,10 @@
 # The .exe carries the C runtime, so it opens on any Windows PC without installing anything.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Windows 7 (built with Rust nightly, see COMPILAR-WINDOWS-7.bat).
+[target.x86_64-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

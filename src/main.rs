@@ -269,6 +269,13 @@ impl eframe::App for App {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(tema::c().bg).inner_margin(egui::Margin { left: 30, right: 30, top: 26, bottom: 10 })).show(ui, |ui| {
+            if OLD_PS.get() == Some(&true) {
+                banner(ui, "Este Windows tem o PowerShell 2.0, antigo demais para as análises. Instale o Windows Management Framework 5.1 (gratuito, da Microsoft; precisa do Windows 7 SP1 e do .NET 4.5.2 ou mais novo) e reinicie o computador.", |ui| {
+                    if ui.add(tema::secondary("external-link", "Baixar da Microsoft")).clicked() {
+                        usb::open_url(WMF_URL);
+                    }
+                });
+            }
             match self.tab {
                 1 => return self.saude.ui(ui),
                 2 => return self.teste.ui(ui),
@@ -512,6 +519,11 @@ fn main() -> eframe::Result {
     }
     opts.viewport = vp;
 
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        let major = run_ps("$PSVersionTable.PSVersion.Major").and_then(|o| o.trim().parse::<u32>().ok());
+        let _ = OLD_PS.set(major.is_some_and(|m| m < 3));
+    });
     let res = eframe::run_native(
         "Ficha Técnica do Computador",
         opts,
@@ -527,6 +539,16 @@ fn main() -> eframe::Result {
     backup::stop_all();
     res
 }
+
+/// Windows 7 (build 7600/7601; Windows 8 is 9200). Its missing Windows 8+ commands get fallbacks.
+fn is_win7() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| cfg!(windows) && sysinfo::System::kernel_version().ok().and_then(|v| v.rsplit('.').next()?.trim().parse::<u32>().ok()).is_some_and(|b| b < 9200))
+}
+
+/// Set at start-up when Windows PowerShell is older than 3.0 (a Windows 7 without WMF 5.1): the scripts can't run.
+static OLD_PS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+const WMF_URL: &str = "https://www.microsoft.com/en-us/download/details.aspx?id=54616";
 
 /// Computer name, read once (the sidebar draws it every frame).
 fn host_name() -> &'static str {

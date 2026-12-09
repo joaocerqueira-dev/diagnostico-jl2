@@ -270,7 +270,30 @@ fn precheck_write(iso: &std::path::Path, usb: &Usb) -> Result<(), String> {
     if size > usb.size as u64 {
         return Err(format!("A imagem ({}) é maior que o pendrive ({}).", gb(size), gb(usb.size as u64)));
     }
+    // Windows 7 can't open ISOs, so only images that boot when copied byte by byte (Linux) can be written.
+    if super::is_win7() && looks_like_windows_iso(iso) {
+        return Err("No Windows 7 só dá para gravar ISOs do Linux. Para um pendrive de instalação do Windows, use um PC com Windows 10 ou 11.".into());
+    }
     Ok(())
+}
+
+/// Windows install media name their image install.wim / install.esd near the start of the disc.
+fn looks_like_windows_iso(iso: &std::path::Path) -> bool {
+    let Ok(f) = std::fs::File::open(iso) else { return false };
+    let mut head = Vec::new();
+    let _ = f.take(64 << 20).read_to_end(&mut head);
+    head.make_ascii_lowercase();
+    head.windows(11).any(|w| w == b"install.wim" || w == b"install.esd")
+}
+
+#[test]
+fn spots_windows_iso() {
+    let p = std::env::temp_dir().join(format!("jl2-iso-{}.iso", std::process::id()));
+    std::fs::write(&p, [vec![0u8; 40000], b"SOURCES/INSTALL.WIM;1".to_vec()].concat()).unwrap();
+    assert!(looks_like_windows_iso(&p));
+    std::fs::write(&p, vec![0u8; 40000]).unwrap();
+    assert!(!looks_like_windows_iso(&p));
+    let _ = std::fs::remove_file(&p);
 }
 
 #[cfg(windows)]

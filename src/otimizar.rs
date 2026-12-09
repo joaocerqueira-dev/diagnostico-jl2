@@ -171,7 +171,6 @@ Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\DWM' -Name EnableAeroPeek -Va
         desc: "Resolve sites que não abrem por endereço antigo guardado em cache.",
         rec: true,
         ps: r#"
-Clear-DnsClientCache -ErrorAction SilentlyContinue
 ipconfig /flushdns | Out-Null
 'Cache de DNS limpo'
 "#,
