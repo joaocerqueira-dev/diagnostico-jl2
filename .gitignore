@@ -2,3 +2,6 @@
 .DS_Store
 shots/
 *.exe
+.env
+.env.*
+!.env.example

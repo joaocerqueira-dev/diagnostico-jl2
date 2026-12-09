@@ -10,6 +10,7 @@ mod saude;
 mod tema;
 mod teste;
 mod usb;
+mod backup;
 
 #[derive(Deserialize, Clone)]
 struct Item {
@@ -184,6 +185,7 @@ struct App {
     teste: teste::Teste,
     otimizar: otimizar::Otimizar,
     usb: usb::UsbTab,
+    backup: backup::Backup,
 }
 
 impl App {
@@ -244,7 +246,7 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new("FICHA TÉCNICA · DIAGNÓSTICO").size(11.0).family(tema::semi()).color(tema::c().accent_text).extra_letter_spacing(1.2));
                 ui.add_space(26.0);
                 tema::label(ui, "Menu");
-                for (i, (g, name)) in [("clipboard-list", "Ficha técnica"), ("hard-drive", "Saúde do disco"), ("gauge", "Desempenho"), ("settings-sparkle", "Otimização"), ("usb", "Pendrive bootável")].into_iter().enumerate() {
+                for (i, (g, name)) in [("clipboard-list", "Ficha técnica"), ("hard-drive", "Saúde do disco"), ("gauge", "Desempenho"), ("settings-sparkle", "Otimização"), ("usb", "Pendrive bootável"), ("archive", "Backup")].into_iter().enumerate() {
                     if tema::nav_item(ui, g, name, self.tab == i) {
                         self.tab = i;
                     }
@@ -272,6 +274,7 @@ impl eframe::App for App {
                 2 => return self.teste.ui(ui),
                 3 => return self.otimizar.ui(ui),
                 4 => return self.usb.ui(ui),
+                5 => return self.backup.ui(ui),
                 _ => {}
             }
             let ready = self.sections.is_some();
@@ -488,7 +491,7 @@ fn b64_matches_rfc4648() {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
-    let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(4);
+    let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(5);
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned());
 
     let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
@@ -509,17 +512,20 @@ fn main() -> eframe::Result {
     }
     opts.viewport = vp;
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "Ficha Técnica do Computador",
         opts,
         Box::new(move |cc| {
             tema::apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default() };
+            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default() };
             app.start();
             Ok(Box::new(app))
         }),
-    )
+    );
+    // Even if the window closed without dropping the app, no rclone may outlive it.
+    backup::stop_all();
+    res
 }
 
 /// Computer name, read once (the sidebar draws it every frame).

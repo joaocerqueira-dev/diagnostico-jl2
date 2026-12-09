@@ -255,6 +255,11 @@ pub fn src(name: &str) -> egui::ImageSource<'static> {
         "cloud-download" => egui::include_image!("../assets/icons/cloud-download.svg"),
         "external-link" => egui::include_image!("../assets/icons/external-link.svg"),
         "folder-open" => egui::include_image!("../assets/icons/folder-open.svg"),
+        "archive" => egui::include_image!("../assets/icons/archive.svg"),
+        "cloud-upload" => egui::include_image!("../assets/icons/cloud-upload.svg"),
+        "folder-plus" => egui::include_image!("../assets/icons/folder-plus.svg"),
+        "close" => egui::include_image!("../assets/icons/close.svg"),
+        "cloud-check" => egui::include_image!("../assets/icons/cloud-check.svg"),
         "database-backup-corner" => egui::include_image!("../assets/icons/database-backup-corner.svg"),
         _ => egui::include_image!("../assets/icons/info.svg"),
     }

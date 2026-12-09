@@ -51,6 +51,15 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - Etapas visíveis: Baixar ISO → Formatar pendrive → Gravar arquivos → Concluído.
 - Grava em **UEFI + Legacy (MBR)** ou **só UEFI (GPT)**.
 
+### Backup antes de formatar
+- Encontra sozinho Área de Trabalho, Documentos, Downloads, Imagens, Vídeos e Músicas (mesmo se estiverem no OneDrive ou em outro disco) e permite **adicionar outras pastas**.
+- Mostra o tamanho e a quantidade de arquivos antes de começar.
+- **Disco ou pendrive:** cópia direta em pasta ou um único **.zip**; confere o espaço livre e avisa se o destino estiver no disco do Windows.
+- **Nuvem:** OneDrive, Google Drive ou S3 (AWS, Backblaze, Wasabi, R2) através do **rclone** oficial, baixado e conferido pelo SHA-256. O login é feito no navegador; nenhuma senha fica no programa. Tenta de novo sozinho se a internet cair.
+- **Google Drive com app próprio:** se o Google responder `403 rate_limit_exceeded`, use um Client ID/secret seu em **Avançado · credenciais OAuth próprias**, nas variáveis `GOOGLE_DRIVE_CLIENT_ID` / `GOOGLE_DRIVE_CLIENT_SECRET` ou num `.env` ao lado do programa (veja `.env.example`). O `.env` não vai para o GitHub.
+- Progresso com arquivo atual, %, velocidade, tempo decorrido e tempo restante, e botão **Cancelar**.
+- Arquivos em uso ou sem permissão são pulados e listados no **relatório final**, que também é salvo junto com o backup.
+
 ### Visual
 - Design system JL2 Solutions: tema escuro e claro, fonte Space Grotesk e ícones coolicons.
 
@@ -78,6 +87,7 @@ cargo build --release
 |---|---|
 | `src/main.rs` | Janela principal, ficha técnica e PDF |
 | `src/saude.rs`, `src/saude.ps1` | Saúde do disco |
+| `src/backup.rs` | Backup antes de formatar (local e nuvem) |
 | `src/teste.rs`, `src/temperatura.ps1` | Teste de desempenho e leitura de temperatura |
 | `src/coletar.ps1` | Coleta das informações no Windows |
 | `src/otimizar.rs` | Otimização do Windows |

@@ -74,11 +74,11 @@ impl Default for UsbTab {
 }
 
 /// Locks shared state even if a worker panicked while holding it (a poisoned lock must not take the window down).
-fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn gb(b: u64) -> String {
+pub(super) fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1_073_741_824.0)
 }
 
@@ -121,7 +121,7 @@ fn picks_newest_iso() {
     assert_eq!(newest_folder(r#"<a href="../">..</a><a href="21.3/">x</a><a href="22.3/">y</a><a href="22/">z</a>"#).as_deref(), Some("22.3/"));
 }
 
-fn agent() -> ureq::Agent {
+pub(super) fn agent() -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
     use std::time::Duration;
     ureq::Agent::config_builder()
@@ -135,11 +135,11 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
+pub(super) fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
     a.get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Não foi possível acessar {url}: {e}"))
 }
 
-fn sha256_hex(h: sha2::Sha256) -> String {
+pub(super) fn sha256_hex(h: sha2::Sha256) -> String {
     use sha2::Digest;
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -252,7 +252,7 @@ impl Drop for Partial {
 }
 
 /// Free bytes on the disk holding `dir` (the mount point that is the longest prefix of it).
-fn free_space(dir: &std::path::Path) -> Option<u64> {
+pub(super) fn free_space(dir: &std::path::Path) -> Option<u64> {
     let dir = dir.canonicalize().ok()?;
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks.iter().filter(|d| dir.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
@@ -432,7 +432,7 @@ fn write_usb(_: &std::path::Path, _: &Usb, _: bool, _: &Arc<Mutex<Job>>, _: &Ato
     Err("Disponível apenas no Windows.".into())
 }
 
-fn open_url(url: &str) {
+pub(super) fn open_url(url: &str) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(url).spawn();
     #[cfg(target_os = "macos")]
