@@ -250,6 +250,12 @@ pub fn src(name: &str) -> egui::ImageSource<'static> {
         "circle-check" => egui::include_image!("../assets/icons/circle-check.svg"),
         "moon" => egui::include_image!("../assets/icons/moon.svg"),
         "sun" => egui::include_image!("../assets/icons/sun.svg"),
+        "settings-sparkle" => egui::include_image!("../assets/icons/settings-sparkle.svg"),
+        "usb" => egui::include_image!("../assets/icons/usb.svg"),
+        "cloud-download" => egui::include_image!("../assets/icons/cloud-download.svg"),
+        "external-link" => egui::include_image!("../assets/icons/external-link.svg"),
+        "folder-open" => egui::include_image!("../assets/icons/folder-open.svg"),
+        "database-backup-corner" => egui::include_image!("../assets/icons/database-backup-corner.svg"),
         _ => egui::include_image!("../assets/icons/info.svg"),
     }
 }

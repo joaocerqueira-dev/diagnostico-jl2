@@ -128,7 +128,7 @@ impl Saude {
                         ui.label("Sem permissão de administrador, o Windows esconde parte dos contadores de setores e não permite verificar o sistema de arquivos.");
                         #[cfg(windows)]
                         if ui.add(tema::secondary("shield-check", "Abrir como administrador")).clicked() {
-                            relaunch_as_admin(ui.ctx());
+                            super::relaunch_as_admin(ui.ctx(), 1);
                         }
                     });
                 });
@@ -142,18 +142,5 @@ impl Saude {
                 }
             });
         });
-    }
-}
-
-#[cfg(windows)]
-fn relaunch_as_admin(ctx: &egui::Context) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = exe.display().to_string().replace('\'', "''");
-    let ok = super::ps_command(&format!("Start-Process -FilePath '{exe}' -ArgumentList '--tab','1' -Verb RunAs"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }

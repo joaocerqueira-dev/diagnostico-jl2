@@ -19,7 +19,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Placa-mãe e BIOS:** fabricante, modelo e versão.
 - **Discos:** SSD, HD ou NVMe, com capacidade e partições.
 - **Placa de vídeo e rede.**
-- **Salvar PDF:** gera uma ficha formatada na Área de Trabalho.
+- **Salvar PDF:** gera uma ficha formatada e pergunta onde salvar (janela "Salvar como" do Windows).
 - **Copiar:** copia a ficha como texto.
 
 ### Saúde do disco
@@ -32,6 +32,24 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - Teste de estresse do processador de 1, 3 ou 10 minutos, com uma pontuação para 1 núcleo e outra para todos os núcleos.
 - Gráfico da temperatura e do uso ao longo do teste, com a **temperatura máxima** atingida e a queda de desempenho por calor.
 - Parada automática se a temperatura chegar a 100 °C.
+
+### Otimização (Windows 10 e 11)
+- Ajustes seguros, separados por categoria e marcados um a um:
+  - **Limpeza:** arquivos temporários, cache do Windows Update e Prefetch.
+  - **Inicialização e serviços:** apps não essenciais ao ligar o PC, telemetria e serviços pouco usados.
+  - **Energia e visual:** planos Alto desempenho e Desempenho máximo, e efeitos visuais.
+  - **Rede e sistema:** limpeza do cache de DNS e menus mais rápidos.
+- Botões **Recomendadas** e **Selecionar tudo**.
+- Cria um **ponto de restauração** antes de aplicar, para dar para desfazer tudo.
+- Mostra o progresso e um registro do que foi feito em cada passo.
+
+### Pendrive bootável
+- **Windows 10/11:** abre a página oficial da Microsoft para baixar a ISO e depois grava a ISO escolhida.
+- **Ubuntu, Linux Mint e Debian:** baixa a versão mais recente do site oficial, com barra de progresso, botão de cancelar e conferência do SHA-256.
+- Lista apenas pendrives USB; o disco do Windows nunca aparece.
+- Antes de apagar, pede uma **confirmação explícita**.
+- Etapas visíveis: Baixar ISO → Formatar pendrive → Gravar arquivos → Concluído.
+- Grava em **UEFI + Legacy (MBR)** ou **só UEFI (GPT)**.
 
 ### Visual
 - Design system JL2 Solutions: tema escuro e claro, fonte Space Grotesk e ícones coolicons.
@@ -62,6 +80,8 @@ cargo build --release
 | `src/saude.rs`, `src/saude.ps1` | Saúde do disco |
 | `src/teste.rs`, `src/temperatura.ps1` | Teste de desempenho e leitura de temperatura |
 | `src/coletar.ps1` | Coleta das informações no Windows |
+| `src/otimizar.rs` | Otimização do Windows |
+| `src/usb.rs`, `src/usb_*.ps1` | Download de ISO e pendrive bootável |
 | `src/tema.rs` | Design system (cores, fontes, componentes) |
 | `src/pdf.rs` | Geração do PDF |
 | `assets/` | Logo, ícones e fontes |

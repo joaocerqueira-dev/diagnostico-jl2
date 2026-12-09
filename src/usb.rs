@@ -1,0 +1,646 @@
+//! Download an ISO (checked against the official SHA-256 list) and turn a USB drive into a bootable installer.
+use super::tema;
+use eframe::egui::{self, RichText};
+use serde::Deserialize;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// A Linux distribution downloaded straight from its official mirror.
+struct Distro {
+    name: &'static str,
+    desc: &'static str,
+    /// Folder listing whose highest version sub-folder holds the checksums (Mint changes folder per version).
+    listing: Option<&'static str>,
+    sums: &'static str,
+    prefix: &'static str,
+    suffix: &'static str,
+}
+
+// ponytail: Ubuntu's LTS codename is fixed; bump "resolute" when the next LTS (28.04) ships.
+const DISTROS: &[Distro] = &[
+    Distro { name: "Ubuntu", desc: "Ubuntu Desktop LTS (64 bits)", listing: None, sums: "https://releases.ubuntu.com/resolute/SHA256SUMS", prefix: "ubuntu-", suffix: "-desktop-amd64.iso" },
+    Distro { name: "Linux Mint", desc: "Linux Mint Cinnamon (64 bits)", listing: Some("https://mirrors.edge.kernel.org/linuxmint/stable/"), sums: "sha256sum.txt", prefix: "linuxmint-", suffix: "-cinnamon-64bit.iso" },
+    Distro { name: "Debian", desc: "Debian netinst (64 bits, instala pela internet)", listing: None, sums: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/SHA256SUMS", prefix: "debian-", suffix: "-amd64-netinst.iso" },
+];
+
+#[derive(PartialEq, Clone, Copy)]
+enum Source {
+    Windows11,
+    Windows10,
+    Linux(usize),
+    File,
+}
+
+#[derive(Deserialize, Clone, PartialEq)]
+struct Usb {
+    n: u32,
+    name: String,
+    size: i64,
+    letters: String,
+    labels: String,
+}
+
+#[derive(Default)]
+struct Job {
+    /// 0 baixar, 1 formatar, 2 gravar, 3 pronto.
+    step: usize,
+    done: u64,
+    total: u64,
+    log: Vec<String>,
+    error: Option<String>,
+    finished: bool,
+    iso: Option<PathBuf>,
+}
+
+pub struct UsbTab {
+    source: Source,
+    iso: Option<PathBuf>,
+    usbs: Option<Vec<Usb>>,
+    listing: Option<Arc<Mutex<Option<Vec<Usb>>>>>,
+    usb: Option<Usb>,
+    gpt: bool,
+    job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant, bool)>,
+    confirm: bool,
+    agree: bool,
+}
+
+impl Default for UsbTab {
+    fn default() -> Self {
+        Self { source: Source::Windows11, iso: None, usbs: None, listing: None, usb: None, gpt: false, job: None, confirm: false, agree: false }
+    }
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / 1_073_741_824.0)
+}
+
+/// Picks the newest file `prefix…suffix` from a checksum list ("hash *name" or "hash  name").
+fn newest(sums: &str, prefix: &str, suffix: &str) -> Option<(String, String)> {
+    let key = |n: &str| n.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    sums.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let (hash, name) = (it.next()?, it.next()?.trim_start_matches('*'));
+            // "debian-" must be followed by the version, not "edu-"/"mac-".
+            let rest = name.strip_prefix(prefix)?;
+            let version = rest.strip_suffix(suffix)?;
+            (version.starts_with(|c: char| c.is_ascii_digit()) && hash.len() == 64).then(|| (key(version), hash.to_lowercase(), name.to_string()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, h, n)| (h, n))
+}
+
+/// Highest version folder ("22.3/") in an Apache/nginx listing.
+fn newest_folder(html: &str) -> Option<String> {
+    html.split("href=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .filter(|h| h.ends_with('/') && h.trim_end_matches('/').chars().all(|c| c.is_ascii_digit() || c == '.') && h.len() > 1)
+        .max_by_key(|h| h.trim_end_matches('/').split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>())
+        .map(String::from)
+}
+
+#[test]
+fn picks_newest_iso() {
+    let sums = "aa  ubuntu-24.04.3-desktop-amd64.iso\n".replace("aa", &"a".repeat(64))
+        + &format!("{}  ubuntu-24.04.10-desktop-amd64.iso\n{} *ubuntu-24.04.9-live-server-amd64.iso\n", "b".repeat(64), "c".repeat(64));
+    assert_eq!(newest(&sums, "ubuntu-", "-desktop-amd64.iso").unwrap().1, "ubuntu-24.04.10-desktop-amd64.iso");
+    // "amd64" must not count as part of the version.
+    let point = format!("{h}  ubuntu-26.04-desktop-amd64.iso\n{h}  ubuntu-26.04.1-desktop-amd64.iso\n", h = "f".repeat(64));
+    assert_eq!(newest(&point, "ubuntu-", "-desktop-amd64.iso").unwrap().1, "ubuntu-26.04.1-desktop-amd64.iso");
+    let deb = format!("{} debian-edu-13.8.0-amd64-netinst.iso\n{} debian-13.8.0-amd64-netinst.iso\n", "d".repeat(64), "e".repeat(64));
+    assert_eq!(newest(&deb, "debian-", "-amd64-netinst.iso").unwrap().1, "debian-13.8.0-amd64-netinst.iso");
+    assert_eq!(newest_folder(r#"<a href="../">..</a><a href="21.3/">x</a><a href="22.3/">y</a><a href="22/">z</a>"#).as_deref(), Some("22.3/"));
+}
+
+fn agent() -> ureq::Agent {
+    use ureq::tls::{TlsConfig, TlsProvider};
+    ureq::Agent::config_builder().tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build()).build().new_agent()
+}
+
+fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
+    a.get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Não foi possível acessar {url}: {e}"))
+}
+
+fn sha256_hex(h: sha2::Sha256) -> String {
+    use sha2::Digest;
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn downloads_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or(".".into());
+    let d = PathBuf::from(home).join("Downloads");
+    if d.is_dir() { d } else { std::env::temp_dir() }
+}
+
+/// Downloads the newest ISO of `d` into Downloads, verifying its SHA-256. Reuses a finished earlier download.
+fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let say = |s: String| job.lock().unwrap().log.push(s);
+    let a = agent();
+    say(format!("Procurando a versão mais recente do {}...", d.name));
+    let sums_url = match d.listing {
+        Some(list) => format!("{list}{}{}", newest_folder(&get_text(&a, list)?).ok_or("Lista de versões vazia")?, d.sums),
+        None => d.sums.to_string(),
+    };
+    let (hash, name) = newest(&get_text(&a, &sums_url)?, d.prefix, d.suffix).ok_or("A lista oficial não tem a imagem esperada")?;
+    let url = format!("{}{}", &sums_url[..sums_url.rfind('/').unwrap() + 1], name);
+    let path = downloads_dir().join(&name);
+
+    let mut resp = a.get(&url).call().map_err(|e| format!("Falha ao iniciar o download: {e}"))?;
+    let total = resp.body().content_length().unwrap_or(0);
+    if path.metadata().is_ok_and(|m| m.len() == total && total > 0) {
+        say(format!("{name} já está em Downloads; conferindo o arquivo..."));
+        let mut h = sha2::Sha256::new();
+        let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut buf = vec![0; 4 << 20];
+        let mut n_done = 0u64;
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 || stop.load(Relaxed) {
+                break;
+            }
+            h.update(&buf[..n]);
+            n_done += n as u64;
+            let mut j = job.lock().unwrap();
+            (j.done, j.total) = (n_done, total);
+        }
+        if !stop.load(Relaxed) && sha256_hex(h) == hash {
+            say("Arquivo conferido (SHA-256 confere com o oficial).".into());
+            return Ok(path);
+        }
+    }
+    say(format!("Baixando {name} ({})...", gb(total)));
+    let tmp = path.with_extension("iso.parcial");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("Não foi possível criar o arquivo: {e}"))?);
+    let mut body = resp.body_mut().with_config().limit(u64::MAX).reader();
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut got = 0u64;
+    loop {
+        if stop.load(Relaxed) {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Download cancelado.".into());
+        }
+        let n = body.read(&mut buf).map_err(|e| format!("A conexão caiu durante o download: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| format!("Erro ao gravar em Downloads (disco cheio?): {e}"))?;
+        h.update(&buf[..n]);
+        got += n as u64;
+        {
+            let mut j = job.lock().unwrap();
+            (j.done, j.total) = (got, total);
+        }
+        ctx.request_repaint();
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    if sha256_hex(h) != hash {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("O arquivo baixado está corrompido (SHA-256 não confere). Tente de novo.".into());
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    say(format!("Download concluído e conferido: {}", path.display()));
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn list_usbs() -> Vec<Usb> {
+    let text = super::run_ps(include_str!("usb_listar.ps1")).unwrap_or_default();
+    text.find('[').and_then(|i| serde_json::from_str(text[i..].trim()).ok()).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn list_usbs() -> Vec<Usb> {
+    vec![]
+}
+
+/// Erases the drive and writes the ISO: Windows ISOs are copied to a FAT32 partition, others raw-written.
+#[cfg(windows)]
+fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
+    use std::io::BufRead;
+    let q = |s: &str| s.replace('\'', "''");
+    let script = format!(
+        "$Disk = {}; $Size = {}; $Iso = '{}'; $Style = '{}'\n{}",
+        usb.n,
+        usb.size,
+        q(&iso.display().to_string()),
+        if gpt { "GPT" } else { "MBR" },
+        include_str!("usb_gravar.ps1")
+    );
+    let mut child = super::ps_command(&script).stdout(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut raw = false;
+    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        let line = line.trim().to_string();
+        let mut j = job.lock().unwrap();
+        if let Some(s) = line.strip_prefix("STEP|") {
+            j.step = s.parse().unwrap_or(j.step);
+        } else if let Some(e) = line.strip_prefix("ERRO|") {
+            return Err(e.to_string());
+        } else if line == "MODE|DD" {
+            raw = true;
+        } else if let Some(m) = line.strip_prefix("OK|") {
+            j.log.push(m.into());
+        } else if !line.is_empty() {
+            j.log.push(line);
+        }
+        ctx.request_repaint();
+    }
+    let _ = child.wait();
+    if raw {
+        job.lock().unwrap().step = 2;
+        raw_write(iso, usb, job, stop, ctx)?;
+    }
+    Ok(())
+}
+
+/// Writes the image byte by byte to \\.\PhysicalDriveN (like `dd`). The first block (partition table) goes last,
+/// so Windows can't mount a half-written volume and block the remaining writes.
+#[cfg(windows)]
+fn raw_write(iso: &std::path::Path, usb: &Usb, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    const BLOCK: usize = 4 << 20;
+    let mut src = std::fs::File::open(iso).map_err(|e| e.to_string())?;
+    let total = src.metadata().map_err(|e| e.to_string())?.len();
+    if total > usb.size as u64 {
+        return Err("A imagem é maior que o pendrive.".into());
+    }
+    let mut dev = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\PhysicalDrive{}", usb.n))
+        .map_err(|e| format!("Não foi possível abrir o pendrive para gravação: {e}"))?;
+    job.lock().unwrap().log.push("Gravando a imagem no pendrive...".into());
+    let mut first = vec![0u8; BLOCK];
+    let n0 = read_full(&mut src, &mut first)?;
+    first.truncate(n0.div_ceil(4096) * 4096);
+    let mut buf = vec![0u8; BLOCK];
+    let mut pos = n0 as u64;
+    dev.seek(SeekFrom::Start(BLOCK as u64)).map_err(|e| e.to_string())?;
+    loop {
+        if stop.load(Relaxed) {
+            return Err("Gravação cancelada. O pendrive ficou incompleto: formate-o antes de usar.".into());
+        }
+        let n = read_full(&mut src, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        // Disk writes must be whole sectors; pad the tail with zeros.
+        let len = n.div_ceil(4096) * 4096;
+        buf[n..len].fill(0);
+        dev.write_all(&buf[..len]).map_err(|e| format!("Erro ao gravar no pendrive: {e}"))?;
+        pos += n as u64;
+        {
+            let mut j = job.lock().unwrap();
+            (j.done, j.total) = (pos, total);
+        }
+        ctx.request_repaint();
+    }
+    dev.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    dev.write_all(&first).map_err(|e| format!("Erro ao gravar no pendrive: {e}"))?;
+    dev.flush().map_err(|e| e.to_string())?;
+    let _ = super::run_ps("Update-HostStorageCache");
+    job.lock().unwrap().log.push("Pendrive pronto.".into());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> Result<usize, String> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]).map_err(|e| e.to_string())? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(not(windows))]
+fn write_usb(_: &std::path::Path, _: &Usb, _: bool, _: &Arc<Mutex<Job>>, _: &AtomicBool, _: &egui::Context) -> Result<(), String> {
+    Err("Disponível apenas no Windows.".into())
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+}
+
+impl UsbTab {
+    fn start(&mut self, ctx: &egui::Context, download_only: bool) {
+        let job = Arc::new(Mutex::new(Job { iso: self.iso.clone(), ..Default::default() }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (j, s, c) = (job.clone(), stop.clone(), ctx.clone());
+        let (source, usb, gpt) = (self.source, self.usb.clone(), self.gpt);
+        std::thread::spawn(move || {
+            let res = (|| {
+                let iso = match (source, j.lock().unwrap().iso.clone()) {
+                    (Source::Linux(i), None) => download(&DISTROS[i], &j, &s, &c)?,
+                    (_, Some(p)) => p,
+                    _ => return Err("Escolha a imagem ISO primeiro.".to_string()),
+                };
+                j.lock().unwrap().iso = Some(iso.clone());
+                if download_only {
+                    return Ok(());
+                }
+                j.lock().unwrap().step = 1;
+                write_usb(&iso, usb.as_ref().ok_or("Escolha o pendrive.")?, gpt, &j, &s, &c)
+            })();
+            let mut jj = j.lock().unwrap();
+            match res {
+                Ok(()) if !download_only => jj.step = 3,
+                Ok(()) => {}
+                Err(e) => jj.error = Some(e),
+            }
+            jj.finished = true;
+            c.request_repaint();
+        });
+        self.job = Some((job, stop, Instant::now(), download_only));
+    }
+
+    fn refresh(&mut self) {
+        let slot = Arc::new(Mutex::new(None));
+        let s = slot.clone();
+        std::thread::spawn(move || *s.lock().unwrap() = Some(list_usbs()));
+        self.listing = Some(slot);
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // Collect finished background work.
+        if let Some(found) = self.listing.as_ref().and_then(|l| l.lock().unwrap().take()) {
+            if self.usb.as_ref().is_some_and(|u| !found.contains(u)) {
+                self.usb = None;
+            }
+            self.usbs = Some(found);
+            self.listing = None;
+        }
+        if self.usbs.is_none() && self.listing.is_none() && cfg!(windows) {
+            self.refresh();
+        }
+        if self.listing.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let busy = self.job.as_ref().is_some_and(|(j, ..)| !j.lock().unwrap().finished);
+        if let Some((j, ..)) = &self.job {
+            let j = j.lock().unwrap();
+            if j.finished && j.error.is_none() && self.iso.is_none() {
+                self.iso = j.iso.clone();
+            }
+        }
+
+        let ready = self.iso.is_some() || matches!(self.source, Source::Linux(_));
+        let mut create = false;
+        let mut cancel = false;
+        tema::page_header(ui, "Pendrive de instalação", "Baixe o Windows ou Linux e crie um pendrive bootável (UEFI e Legacy)", |ui| {
+            if busy {
+                cancel = ui.add(tema::danger("stop", "Cancelar")).clicked();
+            } else {
+                create = ui.add_enabled(cfg!(windows) && ready && self.usb.is_some(), tema::danger("usb", "Criar pendrive bootável")).clicked();
+            }
+        });
+        if !cfg!(windows) {
+            super::notice(ui, "A gravação do pendrive funciona apenas no Windows. Neste computador dá para baixar a ISO.");
+        } else if !super::is_admin() {
+            super::admin_notice(ui, "Para formatar e gravar o pendrive é preciso permissão de administrador.", 4);
+        }
+        if cancel {
+            if let Some((_, s, ..)) = &self.job {
+                s.store(true, Relaxed);
+            }
+        }
+        if create {
+            self.confirm = true;
+            self.agree = false;
+        }
+
+        egui::ScrollArea::vertical().id_salt("usb").show(ui, |ui| {
+            self.progress(ui);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.columns(2, |c| {
+                    // Plain top-down layout: the columns' justified layout would stretch the wrapped text.
+                    let top = egui::Layout::top_down(egui::Align::Min);
+                    c[0].with_layout(top, |ui| self.iso_card(ui));
+                    c[1].with_layout(top, |ui| self.usb_card(ui));
+                });
+            });
+        });
+
+        if self.confirm {
+            self.confirm_modal(ui);
+        }
+    }
+
+    /// Step 1: which system, and the ISO file.
+    fn iso_card(&mut self, ui: &mut egui::Ui) {
+        let p = tema::c();
+        tema::label(ui, "1 · Sistema");
+        tema::card(false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let opts = [(Source::Windows11, "Windows 11"), (Source::Windows10, "Windows 10")]
+                    .into_iter()
+                    .chain(DISTROS.iter().enumerate().map(|(i, d)| (Source::Linux(i), d.name)))
+                    .chain([(Source::File, "Arquivo ISO")]);
+                for (s, name) in opts {
+                    if tema::choice(ui, self.source == s, name) && self.source != s {
+                        self.source = s;
+                        self.iso = None;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            match self.source {
+                Source::Windows11 | Source::Windows10 => {
+                    let (url, v) = if self.source == Source::Windows11 {
+                        ("https://www.microsoft.com/pt-br/software-download/windows11", "11")
+                    } else {
+                        ("https://www.microsoft.com/pt-br/software-download/windows10ISO", "10")
+                    };
+                    ui.add(egui::Label::new(RichText::new(format!("A Microsoft só entrega a ISO do Windows {v} pela página oficial. Baixe por lá (opção \"Baixar imagem de disco ISO\") e depois escolha o arquivo aqui.")).color(p.muted)).wrap());
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(tema::secondary("external-link", "Abrir página da Microsoft")).clicked() {
+                            open_url(url);
+                        }
+                        self.pick_button(ui);
+                    });
+                }
+                Source::Linux(i) => {
+                    ui.label(RichText::new(DISTROS[i].desc).family(tema::semi()));
+                    ui.add(egui::Label::new(RichText::new("Baixada do site oficial e conferida pelo SHA-256 publicado. Fica salva em Downloads.").color(p.muted)).wrap());
+                    ui.add_space(8.0);
+                    if self.iso.is_none() && ui.add(tema::secondary("cloud-download", "Baixar ISO agora")).clicked() {
+                        self.start(ui.ctx(), true);
+                    }
+                }
+                Source::File => {
+                    ui.add(egui::Label::new(RichText::new("Use uma ISO que já está no computador (Windows ou Linux).").color(p.muted)).wrap());
+                    ui.add_space(8.0);
+                    self.pick_button(ui);
+                }
+            }
+            if let Some(iso) = &self.iso {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    tema::inline(ui, "circle-check", p.success);
+                    ui.add(egui::Label::new(RichText::new(iso.file_name().unwrap_or_default().to_string_lossy()).family(tema::semi())).truncate());
+                });
+            }
+        });
+    }
+
+    fn pick_button(&mut self, ui: &mut egui::Ui) {
+        if ui.add(tema::secondary("folder-open", "Escolher arquivo ISO")).clicked() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("Imagem ISO", &["iso"]).set_directory(downloads_dir()).pick_file() {
+                self.iso = Some(f);
+            }
+        }
+    }
+
+    /// Step 2: the USB drive and the partition scheme.
+    fn usb_card(&mut self, ui: &mut egui::Ui) {
+        let p = tema::c();
+        tema::label(ui, "2 · Pendrive");
+        tema::card(false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pendrives conectados").family(tema::semi()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.listing.is_some() {
+                        ui.add(egui::Spinner::new().color(p.accent));
+                    } else if ui.add_enabled(cfg!(windows), tema::ghost("rotate-right", "Atualizar")).clicked() {
+                        self.refresh();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let list = self.usbs.clone().unwrap_or_default();
+            if list.is_empty() {
+                ui.add(egui::Label::new(RichText::new(if self.usbs.is_none() && cfg!(windows) { "Procurando..." } else { "Nenhum pendrive encontrado. Conecte um (8 GB ou mais) e clique em Atualizar." }).color(p.muted)).wrap());
+            }
+            for u in list {
+                let sel = self.usb.as_ref() == Some(&u);
+                let fill = if sel { p.accent.gamma_multiply(0.12) } else { p.surface2 };
+                let r = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, if sel { p.accent } else { p.border }))
+                    .corner_radius(tema::R_MD)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            tema::icon(ui, "usb", p.accent_text, 34.0);
+                            ui.vertical(|ui| {
+                                let letter = if u.letters.is_empty() { "sem letra".into() } else { u.letters.clone() };
+                                let label = if u.labels.is_empty() { String::new() } else { format!(" · {}", u.labels) };
+                                ui.label(RichText::new(format!("{letter}{label}")).family(tema::semi()));
+                                ui.label(RichText::new(format!("{} · {}", u.name, gb(u.size as u64))).size(13.0).color(p.muted));
+                            });
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.usb = Some(u.clone());
+                }
+                ui.add_space(6.0);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Tipo de inicialização (para ISOs do Windows)").size(13.0).color(p.muted));
+            ui.horizontal(|ui| {
+                if tema::choice(ui, !self.gpt, "UEFI + Legacy (MBR)") {
+                    self.gpt = false;
+                }
+                if tema::choice(ui, self.gpt, "Só UEFI (GPT)") {
+                    self.gpt = true;
+                }
+            });
+            ui.add(egui::Label::new(RichText::new("MBR funciona na maioria dos computadores. Linux é gravado como imagem completa e já serve para os dois.").size(12.5).color(p.muted)).wrap());
+        });
+    }
+
+    /// Stepper, progress bar and log of the running (or last) job.
+    fn progress(&mut self, ui: &mut egui::Ui) {
+        let p = tema::c();
+        let Some((job, _, t0, download_only)) = &self.job else { return };
+        let j = job.lock().unwrap();
+        tema::card(true).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !download_only {
+                tema::stepper(ui, &["Baixar ISO", "Formatar pendrive", "Gravar arquivos", "Concluído"], j.step);
+                ui.add_space(10.0);
+            }
+            ui.horizontal(|ui| {
+                if let Some(e) = &j.error {
+                    tema::inline(ui, "triangle-warning", p.danger);
+                    ui.add(egui::Label::new(RichText::new(e).color(p.danger).family(tema::semi())).wrap());
+                } else if j.finished {
+                    tema::inline(ui, "circle-check", p.success);
+                    ui.label(RichText::new(if *download_only { "ISO pronta. Agora escolha o pendrive." } else { "Pendrive bootável pronto! Já pode remover e usar." }).family(tema::bold()));
+                } else {
+                    ui.add(egui::Spinner::new().color(p.accent));
+                    ui.label(RichText::new(j.log.last().cloned().unwrap_or("Iniciando...".into())).family(tema::semi()));
+                }
+            });
+            if !j.finished && j.total > 0 && (j.step == 0 || j.step == 2) {
+                let secs = t0.elapsed().as_secs_f64().max(1.0);
+                ui.add_space(8.0);
+                ui.add(egui::ProgressBar::new(j.done as f32 / j.total as f32).fill(p.accent).corner_radius(6).show_percentage());
+                ui.label(RichText::new(format!("{} de {} · {:.1} MB/s", gb(j.done), gb(j.total), j.done as f64 / secs / 1_048_576.0)).size(13.0).color(p.muted));
+            }
+            if j.log.len() > 1 {
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new(RichText::new("Detalhes").size(13.0).color(p.muted)).id_salt("usb-log").show(ui, |ui| {
+                    for l in &j.log {
+                        ui.label(RichText::new(l).monospace().size(12.0).color(p.muted));
+                    }
+                });
+            }
+        });
+        ui.add_space(16.0);
+    }
+
+    /// Explicit "this erases everything" confirmation.
+    fn confirm_modal(&mut self, ui: &mut egui::Ui) {
+        let p = tema::c();
+        let Some(u) = self.usb.clone() else {
+            self.confirm = false;
+            return;
+        };
+        let mut go = false;
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("usb-confirm")).frame(tema::card(false).inner_margin(24)).show(ui.ctx(), |ui| {
+            ui.set_width(440.0);
+            ui.horizontal(|ui| {
+                tema::icon(ui, "triangle-warning", p.danger, 40.0);
+                ui.label(RichText::new("Apagar o pendrive?").size(20.0).family(tema::bold()));
+            });
+            ui.add_space(10.0);
+            let letter = if u.letters.is_empty() { String::new() } else { format!(" ({})", u.letters) };
+            ui.add(egui::Label::new(RichText::new(format!("Todos os arquivos de \"{}\"{letter}, {}, serão apagados para sempre e não poderão ser recuperados.", u.name, gb(u.size as u64)))).wrap());
+            ui.add_space(12.0);
+            ui.checkbox(&mut self.agree, "Entendo que todos os dados deste pendrive serão apagados");
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                go = ui.add_enabled(self.agree, tema::danger("usb", "Apagar e criar")).clicked();
+                close = ui.add(tema::ghost("stop", "Cancelar")).clicked();
+            });
+        });
+        if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm = false;
+        }
+        if go {
+            self.confirm = false;
+            self.start(ui.ctx(), false);
+        }
+    }
+}
+

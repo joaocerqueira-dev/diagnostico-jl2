@@ -4,10 +4,12 @@ use eframe::egui;
 use serde::Deserialize;
 use std::sync::mpsc::{Receiver, channel};
 
+mod otimizar;
 mod pdf;
 mod saude;
 mod tema;
 mod teste;
+mod usb;
 
 #[derive(Deserialize, Clone)]
 struct Item {
@@ -173,12 +175,15 @@ struct App {
     rx: Option<Receiver<Vec<Section>>>,
     when: String,
     status: String,
+    status_err: bool,
     shot: Option<String>,
     frames: u32,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tab: usize,
     saude: saude::Saude,
     teste: teste::Teste,
+    otimizar: otimizar::Otimizar,
+    usb: usb::UsbTab,
 }
 
 impl App {
@@ -239,7 +244,7 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new("FICHA TÉCNICA · DIAGNÓSTICO").size(11.0).family(tema::semi()).color(tema::c().accent_text).extra_letter_spacing(1.2));
                 ui.add_space(26.0);
                 tema::label(ui, "Menu");
-                for (i, (g, name)) in [("clipboard-list", "Ficha técnica"), ("hard-drive", "Saúde do disco"), ("gauge", "Desempenho")].into_iter().enumerate() {
+                for (i, (g, name)) in [("clipboard-list", "Ficha técnica"), ("hard-drive", "Saúde do disco"), ("gauge", "Desempenho"), ("settings-sparkle", "Otimização"), ("usb", "Pendrive bootável")].into_iter().enumerate() {
                     if tema::nav_item(ui, g, name, self.tab == i) {
                         self.tab = i;
                     }
@@ -265,6 +270,8 @@ impl eframe::App for App {
             match self.tab {
                 1 => return self.saude.ui(ui),
                 2 => return self.teste.ui(ui),
+                3 => return self.otimizar.ui(ui),
+                4 => return self.usb.ui(ui),
                 _ => {}
             }
             let ready = self.sections.is_some();
@@ -280,14 +287,18 @@ impl eframe::App for App {
                 self.start();
             }
             if save {
-                self.status = save_pdf(self.sections.as_deref().unwrap_or_default(), &self.when);
+                match save_pdf(self.sections.as_deref().unwrap_or_default(), &self.when) {
+                    Ok(Some(msg)) => (self.status, self.status_err) = (msg, false),
+                    Ok(None) => {} // dialog closed without saving
+                    Err(msg) => (self.status, self.status_err) = (msg, true),
+                }
             }
             if copy {
                 ctx.copy_text(as_text(self.sections.as_deref().unwrap_or_default(), &self.when));
-                self.status = "Ficha copiada. Cole onde quiser (Ctrl+V).".into();
+                (self.status, self.status_err) = ("Ficha copiada. Cole onde quiser (Ctrl+V).".into(), false);
             }
             if !self.status.is_empty() {
-                tema::badge(ui, &self.status, tema::c().success);
+                tema::badge(ui, &self.status, if self.status_err { tema::c().danger } else { tema::c().success });
                 ui.add_space(10.0);
             }
             let Some(sections) = &self.sections else {
@@ -365,25 +376,96 @@ fn card(ui: &mut egui::Ui, sec: &Section, id: usize) {
     tema::section_card(ui, sec, id);
 }
 
-/// Writes the formatted PDF to the Desktop (or home folder) and opens it.
-fn save_pdf(sections: &[Section], when: &str) -> String {
+/// Asks where to save the formatted PDF (native "Salvar como" window), writes it and opens it.
+/// Ok(None) when the person closes the window without saving.
+fn save_pdf(sections: &[Section], when: &str) -> Result<Option<String>, String> {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or(".".into());
     let desk = std::path::Path::new(&home).join("Desktop");
     let dir = if desk.is_dir() { desk } else { home.into() };
     let host = sysinfo::System::host_name().unwrap_or("computador".into());
     let safe: String = host.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-    let path = dir.join(format!("Ficha tecnica - {safe}.pdf"));
-    let bytes = pdf::build(sections, &highlights(sections), when, &host);
-    match std::fs::write(&path, bytes) {
-        Ok(_) => {
-            #[cfg(windows)]
-            let _ = std::process::Command::new("explorer").arg(&path).spawn();
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&path).spawn();
-            format!("PDF salvo em {}", path.display())
-        }
-        Err(e) => format!("Não foi possível salvar o PDF: {e}"),
+    let Some(mut path) = rfd::FileDialog::new()
+        .set_title("Salvar ficha técnica em PDF")
+        .set_directory(&dir)
+        .set_file_name(format!("Ficha tecnica - {safe}.pdf"))
+        .add_filter("Documento PDF", &["pdf"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        path.set_extension("pdf");
     }
+    let bytes = pdf::build(sections, &highlights(sections), when, &host);
+    std::fs::write(&path, bytes).map_err(|e| format!("Não foi possível salvar o PDF em {}: {e}", path.display()))?;
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(&path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&path).spawn();
+    Ok(Some(format!("PDF salvo em {}", path.display())))
+}
+
+/// Whether this process runs elevated (Windows); other systems answer false.
+fn is_admin() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn IsUserAnAdmin() -> i32;
+        }
+        // SAFETY: no arguments, only reads the process token.
+        unsafe { IsUserAnAdmin() != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Restarts the program elevated, on the given tab, and closes this copy.
+#[cfg(windows)]
+fn relaunch_as_admin(ctx: &egui::Context, tab: usize) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.display().to_string().replace('\'', "''");
+    let ok = ps_command(&format!("Start-Process -FilePath '{exe}' -ArgumentList '--tab','{tab}' -Verb RunAs"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+/// Warning banner (amber) with an icon.
+fn notice(ui: &mut egui::Ui, text: &str) {
+    banner(ui, text, |_| {});
+}
+
+/// Warning banner with an "Abrir como administrador" button that reopens the program on `tab`.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn admin_notice(ui: &mut egui::Ui, text: &str, tab: usize) {
+    banner(ui, text, |ui| {
+        #[cfg(windows)]
+        if ui.add(tema::secondary("shield-check", "Abrir como administrador")).clicked() {
+            relaunch_as_admin(ui.ctx(), tab);
+        }
+    });
+}
+
+fn banner(ui: &mut egui::Ui, text: &str, extra: impl FnOnce(&mut egui::Ui)) {
+    let w = tema::c().warning;
+    egui::Frame::new()
+        .fill(w.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0, w.gamma_multiply(0.5)))
+        .corner_radius(tema::R_MD)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                tema::inline(ui, "triangle-warning", w);
+                ui.label(text);
+                extra(ui);
+            });
+        });
+    ui.add_space(14.0);
 }
 
 fn save_png(path: &str, img: &egui::ColorImage) {
@@ -406,7 +488,7 @@ fn b64_matches_rfc4648() {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
-    let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(2);
+    let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(4);
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned());
 
     let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
@@ -433,7 +515,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             tema::apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default() };
+            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default() };
             app.start();
             Ok(Box::new(app))
         }),
