@@ -1,0 +1,15 @@
+FICHA TECNICA DO COMPUTADOR - COMO GERAR O PROGRAMA
+
+No Windows:
+  1. Copie esta pasta inteira para um PC com Windows 10 ou 11.
+  2. De dois cliques em COMPILAR-NO-WINDOWS.bat.
+  3. Ao terminar, o arquivo "Ficha Tecnica.exe" aparece nesta pasta.
+  O .exe funciona sozinho: copie para um pendrive e use em qualquer PC.
+  Ao abrir, o Windows pede permissao de administrador: ela e necessaria
+  para ler a saude dos discos e os sensores de temperatura.
+  Se o teste de desempenho nao mostrar a temperatura, clique em
+  "Instalar leitor de temperatura" (precisa de internet uma unica vez).
+
+O codigo do programa fica na pasta "src".
+
+Icones: coolicons, de Kryston Schwarze (licenca MIT) - veja assets/icons/LICENSE-coolicons.txt

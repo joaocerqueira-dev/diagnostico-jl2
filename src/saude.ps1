@@ -1,0 +1,119 @@
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$S = New-Object System.Collections.ArrayList
+function GB($b) { if ($b) { '{0:N1} GB' -f ($b / 1GB) } else { '-' } }
+function KV($k, $v) { [ordered]@{ k = [string]$k; v = [string]$v } }
+function Sec($t, $items) { $it = @($items | Where-Object { $_ -and $_.v -and $_.v.Trim() -ne '' }); if ($it.Count) { [void]$S.Add([ordered]@{ t = $t; i = $it }) } }
+
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# SMART data (SATA/IDE) is keyed by the drive's PNP id; NVMe uses the reliability counters instead.
+$smart = @(Get-CimInstance -Namespace root\wmi MSStorageDriver_FailurePredictData)
+$pred = @(Get-CimInstance -Namespace root\wmi MSStorageDriver_FailurePredictStatus)
+$pdisks = @{}
+foreach ($p in @(Get-PhysicalDisk)) { $pdisks[[string]$p.DeviceId] = $p }
+
+function SmartAttrs($bytes) {
+    $a = @{}
+    if (-not $bytes) { return $a }
+    for ($o = 2; $o + 12 -le $bytes.Count; $o += 12) {
+        $id = [int]$bytes[$o]
+        if ($id -eq 0) { continue }
+        [uint64]$raw = 0
+        for ($b = 5; $b -ge 0; $b--) { $raw = $raw * 256 + [uint64]$bytes[$o + 5 + $b] }
+        $a[$id] = $raw
+    }
+    $a
+}
+
+$i = 0
+foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
+    $i++
+    try {
+        $pnp = "$($dd.PNPDeviceID)".ToLower()
+        $d = $pdisks[[string]$dd.Index]
+        $sm = $smart | Where-Object { $pnp -and "$($_.InstanceName)".ToLower().StartsWith($pnp) } | Select-Object -First 1
+        $pf = $pred | Where-Object { $pnp -and "$($_.InstanceName)".ToLower().StartsWith($pnp) } | Select-Object -First 1
+        $at = SmartAttrs $sm.VendorSpecific
+        $rc = if ($d) { $d | Get-StorageReliabilityCounter } else { $null }
+
+        $realoc = $at[5]
+        $pend = $at[197]
+        $incorr = if ($null -ne $at[198]) { $at[198] } else { $at[187] }
+        $crc = $at[199]
+        $horas = if ($rc.PowerOnHours) { $rc.PowerOnHours } elseif ($at[9]) { $at[9] % 4294967296 } else { $null }
+        $temp = if ($rc.Temperature) { $rc.Temperature } elseif ($at[194]) { $at[194] % 256 } else { $null }
+        $errLeit = $rc.ReadErrorsUncorrected
+        $errEscr = $rc.WriteErrorsUncorrected
+        $wear = $rc.Wear
+        $estado = [string]$d.HealthStatus
+
+        $ruins = [uint64]0; foreach ($n in $realoc, $pend, $incorr, $errLeit, $errEscr) { if ($n) { $ruins += $n } }
+        $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
+
+        $sit = 'Boa'
+        $motivos = @()
+        if ($pf.PredictFailure -or $dd.Status -eq 'Pred Fail') { $sit = 'Ruim'; $motivos += 'o próprio disco prevê falha (SMART)' }
+        if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
+        if ($pend -gt 0 -or $incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Ruim'; $motivos += 'há setores ilegíveis ou erros não corrigidos' }
+        if ($sit -ne 'Ruim') {
+            if ($realoc -gt 0) { $sit = 'Atenção'; $motivos += 'o disco já substituiu setores defeituosos' }
+            if ($wear -ge 90) { $sit = 'Atenção'; $motivos += 'o SSD está perto do fim da vida útil' }
+            if ($estado -eq 'Warning') { $sit = 'Atenção'; $motivos += 'o Windows emitiu um alerta para o disco' }
+            if ($crc -gt 0) { $sit = 'Atenção'; $motivos += 'erros de comunicação (verifique o cabo SATA)' }
+        }
+        if (-not $motivos.Count) {
+            if ($sabe -or $estado -eq 'Healthy' -or $dd.Status -eq 'OK') { $motivos = @('nenhum problema encontrado') }
+            else { $sit = 'Não informado'; $motivos = @('o disco não informou seus contadores de saúde') }
+        }
+
+        $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
+        $estadoPt = switch ($estado) { 'Healthy' { 'Saudável' } 'Warning' { 'Alerta' } 'Unhealthy' { 'Com defeito' } default { [string]$dd.Status } }
+
+        Sec ('Disco {0} - {1}' -f $i, $dd.Model) @(
+            KV 'Situação' $sit
+            KV 'Motivo' ($motivos -join '; ')
+            KV 'Tipo' $tipo
+            KV 'Setores defeituosos (total)' $(if ($sabe) { $ruins } else { 'não informado pelo disco' })
+            KV 'Setores realocados' $realoc
+            KV 'Setores pendentes (instáveis)' $pend
+            KV 'Setores incorrigíveis' $incorr
+            KV 'Erros de leitura não corrigidos' $errLeit
+            KV 'Erros de escrita não corrigidos' $errEscr
+            KV 'Erros de cabo / comunicação' $crc
+            KV 'Vida útil restante (SSD)' $(if ($null -ne $wear) { '{0}%' -f (100 - $wear) })
+            KV 'Temperatura do disco' $(if ($temp) { '{0} °C' -f $temp })
+            KV 'Horas ligado' $(if ($horas) { '{0:N0} h' -f $horas })
+            KV 'Capacidade' (GB $dd.Size)
+            KV 'Estado no Windows' $estadoPt
+        )
+    } catch {
+        Sec ('Disco {0} - {1}' -f $i, $dd.Model) @(KV 'Situação' 'Não informado'; KV 'Erro' $_.Exception.Message)
+    }
+}
+if ($i -eq 0) { Sec 'Discos' @(KV 'Situação' 'Não informado'; KV 'Erro' 'O Windows não listou nenhum disco.') }
+
+# File system scan (read-only, online) per lettered volume, each capped at 2 minutes.
+$vol = @()
+foreach ($v in @(Get-Volume | Where-Object { $_.DriveLetter -and $_.FileSystem -in 'NTFS', 'ReFS' } | Sort-Object DriveLetter)) {
+    $r = ''
+    if ($admin) {
+        $job = Start-Job -ScriptBlock { param($l) [string](Repair-Volume -DriveLetter $l -Scan -ErrorAction Stop) } -ArgumentList $v.DriveLetter
+        if (Wait-Job $job -Timeout 120) { $r = [string](Receive-Job $job) } else { Stop-Job $job; $r = 'Timeout' }
+        Remove-Job $job -Force
+    }
+    $txt = switch ($r) {
+        'NoErrorsFound' { 'Boa - nenhum erro encontrado' }
+        'ScanNeeded' { 'Atenção - precisa de verificação completa (chkdsk)' }
+        'SpotFixNeeded' { 'Ruim - há arquivos/estruturas corrompidos, rode "chkdsk /spotfix"' }
+        'FullRepairNeeded' { 'Ruim - corrupção grave, rode "chkdsk /f /r"' }
+        'Timeout' { 'Não concluída (demorou mais de 2 minutos) - rode "chkdsk /scan"' }
+        '' { if ($admin) { 'Não foi possível verificar' } else { 'Requer administrador' } }
+        default { $r }
+    }
+    $vol += KV ('Unidade {0}:' -f $v.DriveLetter) $txt
+}
+Sec 'Verificação do sistema de arquivos' $vol
+
+ConvertTo-Json -InputObject ([ordered]@{ admin = $admin; s = @($S) }) -Depth 7 -Compress
