@@ -10,8 +10,13 @@ try {
         throw 'O pendrive selecionado mudou ou não é removível. Atualize a lista e tente de novo.'
     }
     Say 'Abrindo a imagem ISO...'
+    if (-not (Test-Path -LiteralPath $Iso)) { throw "Arquivo ISO não encontrado: $Iso" }
     $img = Mount-DiskImage -ImagePath $Iso -StorageType ISO -PassThru
-    $src = ($img | Get-Volume).DriveLetter + ':\'
+    # The drive letter can take a moment to appear after mounting.
+    $letter = $null
+    for ($t = 0; $t -lt 20 -and -not $letter; $t++) { $letter = ($img | Get-Volume).DriveLetter; if (-not $letter) { Start-Sleep -Milliseconds 500 } }
+    if (-not $letter) { throw 'O Windows abriu a ISO mas não deu uma letra de unidade a ela.' }
+    $src = "$($letter):\"
     $wim = Join-Path $src 'sources\install.wim'
     $esd = Join-Path $src 'sources\install.esd'
     $windows = (Test-Path $wim) -or (Test-Path $esd)
@@ -39,13 +44,13 @@ try {
     if (-not $p.DriveLetter) { throw 'O Windows não deu uma letra ao pendrive formatado.' }
     Say 'STEP|2'
     Say "Copiando os arquivos de instalação para $dst ..."
-    robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF install.wim | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "A cópia dos arquivos falhou (robocopy $LASTEXITCODE)." }
+    $o = & { $ErrorActionPreference = "Continue"; robocopy $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF install.wim 2>&1 }
+    if ($LASTEXITCODE -ge 8) { throw "A cópia dos arquivos falhou (robocopy $LASTEXITCODE): $(($o | Select-Object -Last 5) -join ' ')" }
     if (Test-Path $wim) {
         if ((Get-Item $wim).Length -ge 4GB) {
             Say 'Dividindo install.wim em partes menores que 4 GB (alguns minutos)...'
-            dism /Split-Image /ImageFile:"$wim" /SWMFile:"$($dst)sources\install.swm" /FileSize:3800 | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "O DISM não conseguiu dividir a imagem ($LASTEXITCODE)." }
+            $o = & { $ErrorActionPreference = "Continue"; dism /Split-Image /ImageFile:"$wim" /SWMFile:"$($dst)sources\install.swm" /FileSize:3800 2>&1 }
+            if ($LASTEXITCODE -ne 0) { throw "O DISM não conseguiu dividir a imagem ($LASTEXITCODE): $(($o | Select-Object -Last 4) -join ' ')" }
         } else {
             Say 'Copiando install.wim...'
             Copy-Item $wim (Join-Path $dst 'sources\') -Force
@@ -54,7 +59,8 @@ try {
     $bs = Join-Path $src 'boot\bootsect.exe'
     if ($Style -eq 'MBR' -and (Test-Path $bs)) {
         Say 'Gravando o setor de inicialização (BIOS/Legacy)...'
-        & $bs /nt60 "$($p.DriveLetter):" /force /mbr | Out-Null
+        $o = & { $ErrorActionPreference = "Continue"; & $bs /nt60 "$($p.DriveLetter):" /force /mbr 2>&1 }
+        if ($LASTEXITCODE -ne 0) { Say "Aviso: bootsect retornou $LASTEXITCODE (o boot UEFI continua funcionando): $(($o | Select-Object -Last 2) -join ' ')" }
     }
     Dismount-DiskImage -ImagePath $Iso | Out-Null
     Say 'OK|Pendrive pronto.'

@@ -73,6 +73,11 @@ impl Default for UsbTab {
     }
 }
 
+/// Locks shared state even if a worker panicked while holding it (a poisoned lock must not take the window down).
+fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1_073_741_824.0)
 }
@@ -118,7 +123,16 @@ fn picks_newest_iso() {
 
 fn agent() -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
-    ureq::Agent::config_builder().tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build()).build().new_agent()
+    use std::time::Duration;
+    ureq::Agent::config_builder()
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .timeout_resolve(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .max_redirects(10)
+        .user_agent("FichaTecnicaJL2/1.0")
+        .build()
+        .new_agent()
 }
 
 fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -139,7 +153,7 @@ fn downloads_dir() -> PathBuf {
 /// Downloads the newest ISO of `d` into Downloads, verifying its SHA-256. Reuses a finished earlier download.
 fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<PathBuf, String> {
     use sha2::Digest;
-    let say = |s: String| job.lock().unwrap().log.push(s);
+    let say = |s: String| lk(job).log.push(s);
     let a = agent();
     say(format!("Procurando a versão mais recente do {}...", d.name));
     let sums_url = match d.listing {
@@ -150,8 +164,13 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
     let url = format!("{}{}", &sums_url[..sums_url.rfind('/').unwrap() + 1], name);
     let path = downloads_dir().join(&name);
 
-    let mut resp = a.get(&url).call().map_err(|e| format!("Falha ao iniciar o download: {e}"))?;
+    // ureq follows redirects and turns 4xx/5xx into errors; also refuse an HTML page served instead of the ISO.
+    let mut resp = a.get(&url).call().map_err(|e| format!("Falha ao iniciar o download de {url}: {e}"))?;
+    let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
     let total = resp.body().content_length().unwrap_or(0);
+    if ctype.starts_with("text/") || (total > 0 && total < 50 << 20) {
+        return Err(format!("O servidor não entregou a imagem (resposta {ctype}, {}). Tente mais tarde.", gb(total)));
+    }
     if path.metadata().is_ok_and(|m| m.len() == total && total > 0) {
         say(format!("{name} já está em Downloads; conferindo o arquivo..."));
         let mut h = sha2::Sha256::new();
@@ -165,7 +184,7 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
             }
             h.update(&buf[..n]);
             n_done += n as u64;
-            let mut j = job.lock().unwrap();
+            let mut j = lk(job);
             (j.done, j.total) = (n_done, total);
         }
         if !stop.load(Relaxed) && sha256_hex(h) == hash {
@@ -173,17 +192,24 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
             return Ok(path);
         }
     }
-    say(format!("Baixando {name} ({})...", gb(total)));
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    if let Some(free) = free_space(dir) {
+        if total > 0 && free < total + (512 << 20) {
+            return Err(format!("Espaço insuficiente em {}: a imagem tem {} e há {} livres.", dir.display(), gb(total), gb(free)));
+        }
+    }
+    say(format!("Baixando {name} ({}) para {}...", gb(total), dir.display()));
     let tmp = path.with_extension("iso.parcial");
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("Não foi possível criar o arquivo: {e}"))?);
+    // Deletes the half-written file on every early return (error, cancel or panic).
+    let mut partial = Partial(Some(tmp.clone()));
+    // Streams 1 MiB at a time straight to disk: memory use stays flat whatever the ISO size.
+    let mut out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(&tmp).map_err(|e| format!("Não foi possível criar o arquivo em Downloads: {e}"))?);
     let mut body = resp.body_mut().with_config().limit(u64::MAX).reader();
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0; 1 << 20];
     let mut got = 0u64;
     loop {
         if stop.load(Relaxed) {
-            drop(out);
-            let _ = std::fs::remove_file(&tmp);
             return Err("Download cancelado.".into());
         }
         let n = body.read(&mut buf).map_err(|e| format!("A conexão caiu durante o download: {e}"))?;
@@ -194,20 +220,57 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
         h.update(&buf[..n]);
         got += n as u64;
         {
-            let mut j = job.lock().unwrap();
+            let mut j = lk(job);
             (j.done, j.total) = (got, total);
         }
         ctx.request_repaint();
     }
-    out.flush().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| format!("Erro ao gravar em Downloads (disco cheio?): {e}"))?;
     drop(out);
+    if total > 0 && got != total {
+        return Err(format!("O download terminou incompleto ({} de {}). Tente de novo.", gb(got), gb(total)));
+    }
     if sha256_hex(h) != hash {
-        let _ = std::fs::remove_file(&tmp);
         return Err("O arquivo baixado está corrompido (SHA-256 não confere). Tente de novo.".into());
     }
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Não foi possível finalizar o arquivo: {e}"))?;
+    partial.0 = None;
     say(format!("Download concluído e conferido: {}", path.display()));
     Ok(path)
+}
+
+/// Removes a temporary download unless it was kept (`.0 = None`).
+struct Partial(Option<PathBuf>);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Free bytes on the disk holding `dir` (the mount point that is the longest prefix of it).
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let dir = dir.canonicalize().ok()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    disks.iter().filter(|d| dir.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
+}
+
+/// Checks done before anything is erased: permission, the ISO is there and fits on the drive.
+fn precheck_write(iso: &std::path::Path, usb: &Usb) -> Result<(), String> {
+    if !super::is_admin() {
+        return Err("É preciso abrir o programa como administrador para gravar o pendrive.".into());
+    }
+    let size = std::fs::metadata(iso).map_err(|e| format!("Não foi possível abrir a ISO {}: {e}", iso.display()))?.len();
+    if size < 1 << 20 {
+        return Err("O arquivo ISO escolhido está vazio ou incompleto.".into());
+    }
+    if size > usb.size as u64 {
+        return Err(format!("A imagem ({}) é maior que o pendrive ({}).", gb(size), gb(usb.size as u64)));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -234,27 +297,69 @@ fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>,
         if gpt { "GPT" } else { "MBR" },
         include_str!("usb_gravar.ps1")
     );
-    let mut child = super::ps_command(&script).stdout(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut child = super::ps_command(&script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Não foi possível iniciar o PowerShell: {e}"))?;
+    // Drain stderr on its own thread so a full pipe can never stall PowerShell; keep it for the error message.
+    let mut err_pipe = child.stderr.take();
+    let stderr = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(e) = err_pipe.as_mut() {
+            let _ = e.read_to_end(&mut v);
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    });
     let mut raw = false;
-    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        let line = line.trim().to_string();
-        let mut j = job.lock().unwrap();
-        if let Some(s) = line.strip_prefix("STEP|") {
-            j.step = s.parse().unwrap_or(j.step);
+    let mut ok = false;
+    let mut failure: Option<String> = None;
+    let mut reader = std::io::BufReader::new(child.stdout.take().ok_or("Sem saída do PowerShell")?);
+    let mut bytes = Vec::new();
+    // Byte lines + lossy UTF-8: one odd character from a tool must not stop the reading (and hang the child).
+    while reader.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
+        let line = String::from_utf8_lossy(&bytes).trim().to_string();
+        bytes.clear();
+        let mut j = lk(job);
+        if let Some(st) = line.strip_prefix("STEP|") {
+            j.step = st.parse().unwrap_or(j.step);
         } else if let Some(e) = line.strip_prefix("ERRO|") {
-            return Err(e.to_string());
+            failure = Some(e.to_string());
         } else if line == "MODE|DD" {
             raw = true;
         } else if let Some(m) = line.strip_prefix("OK|") {
+            ok = true;
             j.log.push(m.into());
         } else if !line.is_empty() {
             j.log.push(line);
         }
+        drop(j);
         ctx.request_repaint();
+        if stop.load(Relaxed) {
+            let _ = child.kill();
+            break;
+        }
     }
-    let _ = child.wait();
+    let status = child.wait();
+    let err_text = stderr.join().unwrap_or_default();
+    let err_tail: String = err_text.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+    if !err_tail.is_empty() {
+        lk(job).log.push(format!("PowerShell: {err_tail}"));
+    }
+    if stop.load(Relaxed) {
+        return Err("Cancelado. O pendrive pode ter ficado incompleto: formate-o antes de usar.".into());
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if !ok && !raw {
+        // PowerShell ended without saying it finished: report its exit code and error text.
+        let code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let detail = if err_tail.is_empty() { String::new() } else { format!(" Detalhe: {err_tail}") };
+        return Err(format!("A preparação do pendrive parou sem concluir (código {code}).{detail}"));
+    }
     if raw {
-        job.lock().unwrap().step = 2;
+        lk(job).step = 2;
         raw_write(iso, usb, job, stop, ctx)?;
     }
     Ok(())
@@ -276,7 +381,7 @@ fn raw_write(iso: &std::path::Path, usb: &Usb, job: &Arc<Mutex<Job>>, stop: &Ato
         .write(true)
         .open(format!(r"\\.\PhysicalDrive{}", usb.n))
         .map_err(|e| format!("Não foi possível abrir o pendrive para gravação: {e}"))?;
-    job.lock().unwrap().log.push("Gravando a imagem no pendrive...".into());
+    lk(job).log.push("Gravando a imagem no pendrive...".into());
     let mut first = vec![0u8; BLOCK];
     let n0 = read_full(&mut src, &mut first)?;
     first.truncate(n0.div_ceil(4096) * 4096);
@@ -297,7 +402,7 @@ fn raw_write(iso: &std::path::Path, usb: &Usb, job: &Arc<Mutex<Job>>, stop: &Ato
         dev.write_all(&buf[..len]).map_err(|e| format!("Erro ao gravar no pendrive: {e}"))?;
         pos += n as u64;
         {
-            let mut j = job.lock().unwrap();
+            let mut j = lk(job);
             (j.done, j.total) = (pos, total);
         }
         ctx.request_repaint();
@@ -306,7 +411,7 @@ fn raw_write(iso: &std::path::Path, usb: &Usb, job: &Arc<Mutex<Job>>, stop: &Ato
     dev.write_all(&first).map_err(|e| format!("Erro ao gravar no pendrive: {e}"))?;
     dev.flush().map_err(|e| e.to_string())?;
     let _ = super::run_ps("Update-HostStorageCache");
-    job.lock().unwrap().log.push("Pendrive pronto.".into());
+    lk(job).log.push("Pendrive pronto.".into());
     Ok(())
 }
 
@@ -341,24 +446,38 @@ impl UsbTab {
         let (j, s, c) = (job.clone(), stop.clone(), ctx.clone());
         let (source, usb, gpt) = (self.source, self.usb.clone(), self.gpt);
         std::thread::spawn(move || {
-            let res = (|| {
-                let iso = match (source, j.lock().unwrap().iso.clone()) {
-                    (Source::Linux(i), None) => download(&DISTROS[i], &j, &s, &c)?,
+            let work = || -> Result<(), String> {
+                // Copy the path out first: holding the lock while download() locks again froze the app.
+                let known = lk(&j).iso.clone();
+                let iso = match (source, known) {
                     (_, Some(p)) => p,
+                    (Source::Linux(i), None) => download(&DISTROS[i], &j, &s, &c)?,
                     _ => return Err("Escolha a imagem ISO primeiro.".to_string()),
                 };
-                j.lock().unwrap().iso = Some(iso.clone());
+                lk(&j).iso = Some(iso.clone());
                 if download_only {
                     return Ok(());
                 }
-                j.lock().unwrap().step = 1;
-                write_usb(&iso, usb.as_ref().ok_or("Escolha o pendrive.")?, gpt, &j, &s, &c)
-            })();
-            let mut jj = j.lock().unwrap();
-            match res {
-                Ok(()) if !download_only => jj.step = 3,
-                Ok(()) => {}
-                Err(e) => jj.error = Some(e),
+                let usb = usb.as_ref().ok_or("Escolha o pendrive.")?;
+                precheck_write(&iso, usb)?;
+                lk(&j).step = 1;
+                write_usb(&iso, usb, gpt, &j, &s, &c)
+            };
+            // A bug in the worker becomes an error message instead of closing the program.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|p| {
+                let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                Err(format!("Erro interno inesperado: {why}"))
+            });
+            let mut jj = lk(&j);
+            if !s.load(Relaxed) {
+                match res {
+                    Ok(()) if !download_only => jj.step = 3,
+                    Ok(()) => {}
+                    Err(e) => {
+                        jj.log.push(format!("ERRO: {e}"));
+                        jj.error = Some(e);
+                    }
+                }
             }
             jj.finished = true;
             c.request_repaint();
@@ -369,13 +488,13 @@ impl UsbTab {
     fn refresh(&mut self) {
         let slot = Arc::new(Mutex::new(None));
         let s = slot.clone();
-        std::thread::spawn(move || *s.lock().unwrap() = Some(list_usbs()));
+        std::thread::spawn(move || *lk(&s) = Some(list_usbs()));
         self.listing = Some(slot);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // Collect finished background work.
-        if let Some(found) = self.listing.as_ref().and_then(|l| l.lock().unwrap().take()) {
+        if let Some(found) = self.listing.as_ref().and_then(|l| lk(l).take()) {
             if self.usb.as_ref().is_some_and(|u| !found.contains(u)) {
                 self.usb = None;
             }
@@ -388,9 +507,9 @@ impl UsbTab {
         if self.listing.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
-        let busy = self.job.as_ref().is_some_and(|(j, ..)| !j.lock().unwrap().finished);
+        let busy = self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished);
         if let Some((j, ..)) = &self.job {
-            let j = j.lock().unwrap();
+            let j = lk(j);
             if j.finished && j.error.is_none() && self.iso.is_none() {
                 self.iso = j.iso.clone();
             }
@@ -403,7 +522,7 @@ impl UsbTab {
             if busy {
                 cancel = ui.add(tema::danger("stop", "Cancelar")).clicked();
             } else {
-                create = ui.add_enabled(cfg!(windows) && ready && self.usb.is_some(), tema::danger("usb", "Criar pendrive bootável")).clicked();
+                create = ui.add_enabled(cfg!(windows) && super::is_admin() && ready && self.usb.is_some(), tema::danger("usb", "Criar pendrive bootável")).clicked();
             }
         });
         if !cfg!(windows) {
@@ -412,8 +531,12 @@ impl UsbTab {
             super::admin_notice(ui, "Para formatar e gravar o pendrive é preciso permissão de administrador.", 4);
         }
         if cancel {
-            if let Some((_, s, ..)) = &self.job {
+            if let Some((j, s, ..)) = &self.job {
                 s.store(true, Relaxed);
+                // The worker cleans up on its own; the screen doesn't wait for a stalled network read.
+                let mut j = lk(j);
+                j.error = Some("Cancelado.".into());
+                j.finished = true;
             }
         }
         if create {
@@ -571,7 +694,7 @@ impl UsbTab {
     fn progress(&mut self, ui: &mut egui::Ui) {
         let p = tema::c();
         let Some((job, _, t0, download_only)) = &self.job else { return };
-        let j = job.lock().unwrap();
+        let j = lk(job);
         tema::card(true).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !download_only {
@@ -644,3 +767,28 @@ impl UsbTab {
     }
 }
 
+
+
+/// Regression: starting a Linux download used to lock the job state forever (the window froze).
+#[test]
+fn download_does_not_freeze_the_job_state() {
+    let ctx = egui::Context::default();
+    let mut t = UsbTab::default();
+    t.source = Source::Linux(0);
+    t.start(&ctx, true);
+    let (job, stop, ..) = t.job.as_ref().unwrap();
+    let t0 = Instant::now();
+    let logged = loop {
+        if let Ok(j) = job.try_lock() {
+            if !j.log.is_empty() {
+                break true;
+            }
+        }
+        if t0.elapsed().as_secs() >= 5 {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    stop.store(true, Relaxed);
+    assert!(logged, "the worker kept the job locked");
+}
