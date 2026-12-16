@@ -29,18 +29,27 @@ echo.
 echo Compilando a versao 64 bits... (a primeira vez demora bastante)
 cargo +nightly build --release --no-default-features -Z build-std --target x86_64-win7-windows-msvc
 if errorlevel 1 goto erro_build
-copy /y "target\x86_64-win7-windows-msvc\release\ficha-tecnica.exe" "Ficha Tecnica - Windows 7 (64 bits).exe" >nul
+rem combase.dll so existe a partir do Windows 8: geramos uma compativel, que vai junto do .exe.
+cargo +nightly build --release -Z build-std --target x86_64-win7-windows-msvc --manifest-path compat\combase\Cargo.toml --target-dir target\combase
+if errorlevel 1 goto erro_build
+if not exist "Windows 7 (64 bits)" mkdir "Windows 7 (64 bits)"
+copy /y "target\x86_64-win7-windows-msvc\release\ficha-tecnica.exe" "Windows 7 (64 bits)\Ficha Tecnica.exe" >nul
+copy /y "target\combase\x86_64-win7-windows-msvc\release\combase.dll" "Windows 7 (64 bits)\combase.dll" >nul
 
 echo.
 echo Compilando a versao 32 bits...
 cargo +nightly build --release --no-default-features -Z build-std --target i686-win7-windows-msvc
 if errorlevel 1 goto erro_build
-copy /y "target\i686-win7-windows-msvc\release\ficha-tecnica.exe" "Ficha Tecnica - Windows 7 (32 bits).exe" >nul
+cargo +nightly build --release -Z build-std --target i686-win7-windows-msvc --manifest-path compat\combase\Cargo.toml --target-dir target\combase
+if errorlevel 1 goto erro_build
+if not exist "Windows 7 (32 bits)" mkdir "Windows 7 (32 bits)"
+copy /y "target\i686-win7-windows-msvc\release\ficha-tecnica.exe" "Windows 7 (32 bits)\Ficha Tecnica.exe" >nul
+copy /y "target\combase\i686-win7-windows-msvc\release\combase.dll" "Windows 7 (32 bits)\combase.dll" >nul
 
 echo.
-echo PRONTO! Foram criados nesta pasta:
-echo   "Ficha Tecnica - Windows 7 (64 bits).exe"
-echo   "Ficha Tecnica - Windows 7 (32 bits).exe"
+echo PRONTO! Foram criadas nesta pasta:
+echo   "Windows 7 (64 bits)"  e  "Windows 7 (32 bits)"
+echo Copie a PASTA inteira para o Windows 7: o combase.dll precisa ficar junto do .exe.
 echo.
 echo No Windows 7 instale antes (gratuitos, da Microsoft):
 echo   - Service Pack 1, .NET Framework 4.5.2 ou mais novo e o

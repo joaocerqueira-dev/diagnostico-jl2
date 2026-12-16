@@ -218,8 +218,25 @@ fn rclone_conf() -> PathBuf {
     app_dir().join("rclone.conf")
 }
 
+/// The account is usable: its section exists and holds a sign-in token (or S3 keys). A sign-in
+/// that was interrupted leaves the section without a token, which doesn't count.
 fn connected(p: Provider) -> bool {
-    std::fs::read_to_string(rclone_conf()).is_ok_and(|t| t.contains(&format!("[{}]", p.remote())))
+    std::fs::read_to_string(rclone_conf()).is_ok_and(|t| section_ready(&t, p))
+}
+
+fn section_ready(conf: &str, p: Provider) -> bool {
+    let head = format!("[{}]", p.remote());
+    let Some(start) = conf.lines().position(|l| l.trim() == head) else { return false };
+    let need = if p == Provider::S3 { "access_key_id" } else { "token" };
+    conf.lines().skip(start + 1).take_while(|l| !l.trim_start().starts_with('[')).any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == need && !v.trim().is_empty()))
+}
+
+#[test]
+fn interrupted_sign_in_is_not_connected() {
+    let conf = "[jl2-gdrive]\ntype = drive\nscope = drive\ntoken = \n\n[jl2-onedrive]\ntype = onedrive\ntoken = {\"access_token\":\"x\"}\n";
+    assert!(!section_ready(conf, Provider::Drive));
+    assert!(section_ready(conf, Provider::OneDrive));
+    assert!(!section_ready(conf, Provider::S3));
 }
 
 fn rclone() -> Command {
@@ -462,6 +479,36 @@ fn connect(p: Provider, s3: &S3) -> Result<(), String> {
         let _ = rclone().args(["config", "delete", p.remote()]).status();
         Err(format!("A conta foi criada mas não respondeu: {}", String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("")))
     }
+}
+
+/// Puts the technical sheet PDF in the connected Google Drive or OneDrive and returns a public
+/// "anyone with the link" address, so the label's QR code opens that same PDF on any phone.
+pub(super) fn publish_pdf(bytes: &[u8], name: &str) -> Result<String, String> {
+    // S3 links expire within a week, so only Drive/OneDrive give a label that keeps working.
+    let p = [Provider::Drive, Provider::OneDrive]
+        .into_iter()
+        .find(|p| connected(*p))
+        .ok_or("Para o QR code abrir o PDF, ele precisa ficar na nuvem. Conecte o Google Drive ou o OneDrive na aba Backup (opção Nuvem) e gere a etiqueta de novo.")?;
+    if !rclone_path().exists() {
+        install_rclone()?;
+    }
+    std::fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
+    let tmp = app_dir().join(name);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Não foi possível preparar o PDF: {e}"))?;
+    let dest = format!("{}:JL2-Fichas/{name}", p.remote());
+    let net = ["--contimeout", "15s", "--timeout", "60s", "--retries", "3"];
+    let up = rclone().arg("copyto").arg(&tmp).arg(&dest).args(net).stdin(Stdio::null()).output();
+    let _ = std::fs::remove_file(&tmp);
+    let up = up.map_err(|e| format!("Não foi possível iniciar o envio: {e}"))?;
+    if !up.status.success() {
+        return Err(format!("Não foi possível enviar o PDF para o {}: {}", p.label(), String::from_utf8_lossy(&up.stderr).trim().lines().last().unwrap_or("")));
+    }
+    let link = rclone().arg("link").arg(&dest).args(net).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let url = String::from_utf8_lossy(&link.stdout).trim().to_string();
+    if !link.status.success() || !url.starts_with("https://") {
+        return Err(format!("O PDF foi enviado, mas o {} não criou o link público: {}", p.label(), String::from_utf8_lossy(&link.stderr).trim().lines().last().unwrap_or("")));
+    }
+    Ok(url)
 }
 
 // ---------- the job ----------

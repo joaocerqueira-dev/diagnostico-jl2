@@ -1,0 +1,15 @@
+# A small combase.dll for Windows 7 only, which doesn't have that file (it arrived in Windows 8).
+# It goes beside "Ficha Tecnica - Windows 7.exe"; on Windows 8+ the system's own combase.dll is
+# always used instead and this one is ignored.
+[package]
+name = "combase"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+strip = true

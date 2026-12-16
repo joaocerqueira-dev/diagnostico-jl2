@@ -20,6 +20,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Discos:** SSD, HD ou NVMe, com capacidade e partições.
 - **Placa de vídeo e rede.**
 - **Salvar PDF:** gera uma ficha formatada e pergunta onde salvar (janela "Salvar como" do Windows).
+- **Etiqueta QR:** gera a etiqueta da JL2 (logo, divisória e QR code) em PNG pronta para imprimir. O QR code abre **o mesmo PDF** do "Salvar PDF". Para funcionar em qualquer celular, o PDF é enviado para a pasta **JL2-Fichas** do Google Drive ou OneDrive conectado na aba Backup, com um link público. Sem uma conta conectada, o programa explica como conectar.
 - **Copiar:** copia a ficha como texto.
 
 ### Saúde do disco
@@ -78,7 +79,7 @@ cargo build --release
 ### Versão para Windows 7
 
 1. Num PC com **Windows 10 ou 11**, dê dois cliques em **`COMPILAR-WINDOWS-7.bat`**. Ele usa a versão *nightly* do Rust, a única que ainda gera programas para o Windows 7.
-2. Saem dois arquivos, **`Ficha Tecnica - Windows 7 (64 bits).exe`** e **`(32 bits).exe`**. Copie o certo para o PC com Windows 7.
+2. Saem duas pastas, **`Windows 7 (64 bits)`** e **`Windows 7 (32 bits)`**, cada uma com o `Ficha Tecnica.exe` e um **`combase.dll`**. Copie a pasta inteira para o PC com Windows 7, porque o `combase.dll` precisa ficar junto do `.exe`. Esse arquivo só existe a partir do Windows 8, então o projeto gera uma versão compatível própria (em `compat/combase`). Não use um `combase.dll` baixado da internet ou tirado de outro Windows: ele não funciona no Windows 7 e pode trazer vírus.
 3. No Windows 7 precisam estar instalados o **Service Pack 1**, o **.NET Framework 4.5.2** ou mais novo e o **Windows Management Framework 5.1**. Se faltar o WMF 5.1, o programa mostra o aviso com o link. O driver de vídeo também precisa estar instalado, porque a tela usa OpenGL.
 
 O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
@@ -104,6 +105,7 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 | `src/usb.rs`, `src/usb_*.ps1` | Download de ISO e pendrive bootável |
 | `src/tema.rs` | Design system (cores, fontes, componentes) |
 | `src/pdf.rs` | Geração do PDF |
+| `src/etiqueta.rs` | Etiqueta com QR code |
 | `assets/` | Logo, ícones e fontes |
 
 Tecnologias: Rust, egui/eframe e PowerShell/WMI.

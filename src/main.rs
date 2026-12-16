@@ -11,6 +11,7 @@ mod tema;
 mod teste;
 mod usb;
 mod backup;
+mod etiqueta;
 
 #[derive(Deserialize, Clone)]
 struct Item {
@@ -186,6 +187,7 @@ struct App {
     otimizar: otimizar::Otimizar,
     usb: usb::UsbTab,
     backup: backup::Backup,
+    etiqueta: Option<etiqueta::Etiqueta>,
 }
 
 impl App {
@@ -288,9 +290,11 @@ impl eframe::App for App {
             let mut copy = false;
             let mut save = false;
             let mut again = false;
+            let mut label = false;
             tema::page_header(ui, "Ficha técnica", "Visão completa do hardware e do sistema deste computador", |ui| {
                 again = ui.add_enabled(ready, tema::primary("rotate-right", "Analisar novamente")).clicked();
                 save = ui.add_enabled(ready, tema::secondary("save", "Salvar PDF")).clicked();
+                label = ui.add_enabled(ready, tema::secondary("grid", "Etiqueta QR")).clicked();
                 copy = ui.add_enabled(ready, tema::ghost("copy", "Copiar")).clicked();
             });
             if again {
@@ -302,6 +306,12 @@ impl eframe::App for App {
                     Ok(None) => {} // dialog closed without saving
                     Err(msg) => (self.status, self.status_err) = (msg, true),
                 }
+            }
+            if label {
+                self.etiqueta = Some(etiqueta::Etiqueta::new(self.sections.as_deref().unwrap_or_default(), &self.when, &ctx));
+            }
+            if self.etiqueta.as_mut().is_some_and(|e| !e.ui(&ctx)) {
+                self.etiqueta = None;
             }
             if copy {
                 ctx.copy_text(as_text(self.sections.as_deref().unwrap_or_default(), &self.when));
@@ -530,7 +540,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             tema::apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default() };
+            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None };
             app.start();
             Ok(Box::new(app))
         }),
