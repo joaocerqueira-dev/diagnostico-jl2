@@ -34,7 +34,7 @@ impl Folder {
         let (s, p) = (scan.clone(), path.clone());
         std::thread::spawn(move || {
             let (mut files, mut bytes) = (0, 0);
-            walk(&p, &AtomicBool::new(false), &mut |_, len| {
+            walk(&p, &[], &AtomicBool::new(false), &mut |_, len| {
                 files += 1;
                 bytes += len;
                 if files % 500 == 0 {
@@ -46,6 +46,43 @@ impl Folder {
         });
         Self { name, path, on: true, custom, scan }
     }
+}
+
+/// One destination name per source: "Fotos", "Fotos (2)", "Fotos (3)". Case is ignored, like Windows does,
+/// and a source really called "Fotos (2)" keeps its name.
+fn unique_names(names: &[String]) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut taken: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .map(|n| {
+            if seen.insert(n.to_lowercase()) {
+                return n.clone();
+            }
+            let mut i = 2;
+            while !taken.insert(format!("{n} ({i})").to_lowercase()) {
+                i += 1;
+            }
+            format!("{n} ({i})")
+        })
+        .collect()
+}
+
+/// The path with links resolved and the real upper/lower case, or as given when that fails.
+fn real(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Adds a folder picked by the person. One already in the list is ticked instead of repeated.
+fn add_folder(folders: &mut Vec<Folder>, path: PathBuf) {
+    let new = real(&path);
+    if let Some(f) = folders.iter_mut().find(|f| real(&f.path) == new) {
+        f.on = true;
+        return;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Pasta".into());
+    folders.push(Folder::new(name, path, true));
 }
 
 /// The person's standard folders (Windows asks the shell, so folders moved to OneDrive or another drive are found).
@@ -76,28 +113,37 @@ $d = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self
         .collect()
 }
 
-/// Files that must not be followed or read: links/junctions (loops, duplicates) and cloud-only placeholders.
+/// What must not be followed or read: links/junctions (loops, duplicates) and cloud-only files.
+/// On Windows `is_symlink` covers junctions too, but not OneDrive's own reparse points, which hold real data.
 fn skip_reason(meta: &std::fs::Metadata) -> Option<&'static str> {
     if meta.file_type().is_symlink() {
-        return Some("atalho/link (ignorado)");
+        return Some("link ou junção: o conteúdo de destino não foi copiado");
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         let a = meta.file_attributes();
-        if a & 0x400 != 0 {
-            return Some("ponto de junção (ignorado)");
-        }
         // FILE_ATTRIBUTE_OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS: the file lives only in the cloud.
-        if a & (0x1000 | 0x40000 | 0x400000) != 0 {
+        // Folders are walked anyway: what they hold may be on the disk.
+        if meta.is_file() && a & (0x1000 | 0x40000 | 0x400000) != 0 {
             return Some("só existe na nuvem (OneDrive), já está salvo lá");
         }
     }
     None
 }
 
-/// Walks `root` without following links; calls `file` for each regular file and `fail` for what can't be read.
-fn walk(root: &Path, stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), fail: &mut dyn FnMut(&Path, String)) {
+/// The link's target is saved anyway, because `walk` reaches it from one of `sources` (already resolved by `real`).
+/// Windows' hidden "My Pictures"-like junctions in Documents are the usual case.
+fn in_backup(link: &Path, sources: &[PathBuf]) -> bool {
+    let Ok(target) = std::fs::canonicalize(link) else { return false };
+    // A disk mounted in a folder resolves to its own path inside the source, but `walk` doesn't enter it:
+    // no step between the source and the target may be a link.
+    sources.iter().any(|s| target.starts_with(s) && target.ancestors().take_while(|a| a != s).all(|a| std::fs::symlink_metadata(a).is_ok_and(|m| !m.file_type().is_symlink())))
+}
+
+/// Walks `root` without following links; calls `file` for each regular file and `fail` for everything left out,
+/// except links to what `sources` already saves.
+fn walk(root: &Path, sources: &[PathBuf], stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), fail: &mut dyn FnMut(&Path, String)) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if stop.load(Relaxed) {
@@ -110,14 +156,20 @@ fn walk(root: &Path, stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), fail: 
                 continue;
             }
         };
-        for ent in rd.flatten() {
-            let p = ent.path();
+        for ent in rd {
+            let p = match ent {
+                Ok(e) => e.path(),
+                Err(e) => {
+                    fail(&dir, format!("pasta lida só em parte: {e}"));
+                    continue;
+                }
+            };
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 fail(&p, "não foi possível ler".into());
                 continue;
             };
             if let Some(why) = skip_reason(&meta) {
-                if meta.is_file() {
+                if !(meta.file_type().is_symlink() && in_backup(&p, sources)) {
                     fail(&p, why.into());
                 }
                 continue;
@@ -126,6 +178,8 @@ fn walk(root: &Path, stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), fail: 
                 stack.push(p);
             } else if meta.is_file() {
                 file(&p, meta.len());
+            } else {
+                fail(&p, "tipo de arquivo que não pode ser copiado".into());
             }
         }
     }
@@ -601,6 +655,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     }
     let base = format!("Backup JL2 - {} - {}", super::host_name(), stamp());
     let mut buf = vec![0u8; CHUNK];
+    let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let skip = |p: &Path, why: String| lk(job).skipped.push((p.display().to_string(), why));
     let report_at;
 
@@ -613,7 +668,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         let res = (|| -> Result<(), String> {
             for (name, src) in &plan.sources {
                 let mut files = Vec::new();
-                walk(src, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
+                walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
                 for (p, len) in files {
                     if stop.load(Relaxed) {
                         return Err("Backup cancelado.".into());
@@ -672,7 +727,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         let root = dest.join(&base);
         for (name, src) in &plan.sources {
             let mut files = Vec::new();
-            walk(src, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
+            walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
             for (p, len) in files {
                 if stop.load(Relaxed) {
                     return Err("Backup cancelado.".into());
@@ -748,11 +803,12 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     let base = format!("Backup JL2 - {} - {}", super::host_name(), stamp());
     let bucket = if plan.provider == Provider::S3 { format!("{}/", plan.bucket.trim().trim_matches('/')) } else { String::new() };
     let root = format!("{}:{bucket}JL2-Backup/{base}", plan.provider.remote());
+    let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let mut before = 0u64;
     for (name, src) in &plan.sources {
         // Folder size from the same walk, so the bar is right even before rclone's first stats line.
         let (mut size, mut _n) = (0u64, 0u64);
-        walk(src, stop, &mut |_, l| {
+        walk(src, &real_sources, stop, &mut |_, l| {
             size += l;
             _n += 1;
         }, &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
@@ -887,8 +943,10 @@ impl Backup {
 
     fn start(&mut self, ctx: &egui::Context) {
         let (bytes, files, _) = self.totals();
+        let on: Vec<&Folder> = self.folders.iter().flatten().filter(|f| f.on).collect();
+        let names = unique_names(&on.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
         let plan = Plan {
-            sources: self.folders.iter().flatten().filter(|f| f.on).map(|f| (f.name.clone(), f.path.clone())).collect(),
+            sources: names.into_iter().zip(on.iter().map(|f| f.path.clone())).collect(),
             total_bytes: bytes,
             total_files: files,
             mode: self.mode,
@@ -1019,8 +1077,7 @@ impl Backup {
             ui.add_space(4.0);
             if ui.add(tema::ghost("folder-plus", "Adicionar pasta")).clicked() {
                 if let Some(d) = rfd::FileDialog::new().set_title("Escolha uma pasta para incluir no backup").pick_folder() {
-                    let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("Pasta".into());
-                    folders.push(Folder::new(name, d, true));
+                    add_folder(folders, d);
                 }
             }
             ui.separator();
@@ -1283,6 +1340,121 @@ fn backup_mirror_and_zip_skip_unreadable() {
     // The destination inside a source is refused (it would copy itself forever).
     let plan = Plan { sources: vec![("Src".into(), root.clone())], total_bytes: 0, total_files: 0, mode: Mode::Local, dest: Some(dst.clone()), zip: false, provider: Provider::OneDrive, bucket: String::new() };
     assert!(run_local(&plan, &Arc::new(Mutex::new(Job::default())), &AtomicBool::new(false), &egui::Context::default()).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Runs a local backup of `folders` the way the "Iniciar backup" button does.
+#[cfg(test)]
+fn run_backup(folders: Vec<Folder>, dest: &Path, zip: bool) -> Job {
+    std::fs::create_dir_all(dest).unwrap();
+    let mut b = Backup::default();
+    (b.folders, b.dest, b.zip) = (Some(folders), Some(dest.to_path_buf()), zip);
+    b.start(&egui::Context::default());
+    let job = b.job.as_ref().unwrap().0.clone();
+    let t0 = Instant::now();
+    while !lk(&job).finished {
+        assert!(t0.elapsed() < Duration::from_secs(30), "backup did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::mem::take(&mut *lk(&job))
+}
+
+/// A link to a folder: a symlink here, a junction on Windows (needs no administrator rights).
+#[cfg(test)]
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).status().unwrap().success());
+}
+
+#[test]
+fn same_named_sources_keep_both_contents() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-same-{}", std::process::id()));
+    let (a, b) = (root.join("d/Fotos"), root.join("e/Fotos"));
+    for (dir, text) in [(&a, "from d"), (&b, "from e")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("1.txt"), text).unwrap();
+    }
+    for zip in [false, true] {
+        let folders = [&a, &b].map(|p| Folder::new("Fotos".into(), p.clone(), true)).into();
+        let j = run_backup(folders, &root.join(format!("dst-{zip}")), zip);
+        assert_eq!((j.error, j.skipped, j.done_files), (None, vec![], 2), "zip={zip}");
+        for (name, text) in [("Fotos/1.txt", "from d"), ("Fotos (2)/1.txt", "from e")] {
+            let mut got = String::new();
+            if zip {
+                let mut z = zip::ZipArchive::new(std::fs::File::open(&j.dest).unwrap()).unwrap();
+                z.by_name(name).unwrap().read_to_string(&mut got).unwrap();
+            } else {
+                got = std::fs::read_to_string(Path::new(&j.dest).join(name)).unwrap();
+            }
+            assert_eq!(got, text, "zip={zip}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn skipped_links_are_reported_unless_already_in_the_backup() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-link-{}", std::process::id()));
+    let (docs, pics, out) = (root.join("Documents"), root.join("Pictures"), root.join("outside"));
+    for d in [&docs, &pics.join("2024"), &out] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("x.txt"), "x").unwrap();
+    }
+    link_dir(&out, &docs.join("to-outside"));
+    link_dir(&pics, &docs.join("My Pictures")); // like Windows' own hidden junctions in Documents
+    link_dir(&pics.join("2024"), &docs.join("to-2024"));
+    let gone = root.join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    link_dir(&gone, &docs.join("broken"));
+    std::fs::remove_dir(&gone).unwrap();
+    let mut want = vec![docs.join("to-outside"), docs.join("broken")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(out.join("x.txt"), docs.join("file-outside")).unwrap();
+        std::os::unix::fs::symlink(docs.join("x.txt"), docs.join("file-inside")).unwrap();
+        want.push(docs.join("file-outside"));
+    }
+    want.sort();
+    for zip in [false, true] {
+        let folders = vec![Folder::new("Documentos".into(), docs.clone(), false), Folder::new("Imagens".into(), pics.clone(), false)];
+        let j = run_backup(folders, &root.join(format!("dst-{zip}")), zip);
+        let mut got: Vec<PathBuf> = j.skipped.iter().map(|(p, _)| p.into()).collect();
+        got.sort();
+        assert_eq!((j.error, got, j.done_files), (None, want.clone(), 2), "zip={zip}");
+    }
+    // A folder left out of the backup doesn't count as saved.
+    let mut pictures = Folder::new("Imagens".into(), pics.clone(), false);
+    pictures.on = false;
+    let j = run_backup(vec![Folder::new("Documentos".into(), docs.clone(), false), pictures], &root.join("dst-off"), false);
+    assert!(j.skipped.iter().any(|(p, _)| Path::new(p) == docs.join("My Pictures")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn destination_names_are_unique() {
+    let u = |n: &[&str]| unique_names(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(u(&["Fotos", "Docs", "Fotos", "Fotos"]), ["Fotos", "Docs", "Fotos (2)", "Fotos (3)"]);
+    // A source really called "Fotos (2)" keeps its name, wherever it is in the list.
+    assert_eq!(u(&["Fotos", "Fotos", "Fotos (2)"]), ["Fotos", "Fotos (3)", "Fotos (2)"]);
+    assert_eq!(u(&["Fotos (2)", "Fotos", "Fotos"]), ["Fotos (2)", "Fotos", "Fotos (3)"]);
+    // Windows doesn't tell upper from lower case.
+    assert_eq!(u(&["Vídeos", "VÍDEOS", "vídeos (2)"]), ["Vídeos", "VÍDEOS (3)", "vídeos (2)"]);
+}
+
+#[test]
+fn adding_a_listed_folder_does_not_repeat_it() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-add-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    let mut f = vec![Folder::new("Documentos".into(), root.join("a"), false)];
+    f[0].on = false;
+    add_folder(&mut f, root.join("b/../a"));
+    assert_eq!(f.len(), 1);
+    assert!(f[0].on, "picking an unticked folder must select it");
+    add_folder(&mut f, root.join("b"));
+    assert_eq!(f.len(), 2);
     let _ = std::fs::remove_dir_all(&root);
 }
 
