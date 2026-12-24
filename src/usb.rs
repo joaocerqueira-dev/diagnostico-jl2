@@ -1178,6 +1178,32 @@ fn write_script_knows_what_was_shown() {
     assert!(write_script(iso, &external_hd(), true).contains("; $Removable = $false; "));
 }
 
+/// Windows refuses Initialize-Disk on an erased pendrive that kept an empty partition table ("already initialized").
+#[test]
+fn write_script_only_initializes_a_raw_disk() {
+    let s = write_script(std::path::Path::new("/x/win.iso"), &pendrive(), false);
+    // In this order: erase, read the disk again (not from the cache), initialize only if RAW, stop if there are still
+    // partitions, convert if the style is another, partition.
+    let mut rest = s.as_str();
+    for step in [
+        "Clear-Disk -Number $Disk ",
+        "try { Update-Disk -Number $Disk } catch {}",
+        "$after = Get-CheckedDisk; $now = $after.PartitionStyle",
+        "if ($now -eq 'RAW') {",
+        "Initialize-Disk -Number $Disk -PartitionStyle $Style",
+        "try { Update-Disk -Number $Disk } catch {}",
+        "$after = Get-CheckedDisk; $now = $after.PartitionStyle",
+        "if ($now -eq 'RAW') { throw $failed }",
+        "if ($after.PartitionStyle -ne 'RAW' -and $after.NumberOfPartitions -ne 0) {",
+        "throw \"O pendrive ainda tem partições (quantidade: $($after.NumberOfPartitions))",
+        "if ($now -ne $Style) { Set-Disk -Number $Disk -PartitionStyle $Style }",
+        "New-Partition -DiskNumber $Disk ",
+    ] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
+    }
+    assert_eq!((s.matches("Initialize-Disk -").count(), s.matches("Set-Disk -").count()), (1, 1));
+}
+
 #[test]
 fn confirmation_names_the_image_to_be_written() {
     let mut t = tab_after_job(Source::Linux(0), "/x/ubuntu-26.04-desktop-amd64.iso", None);

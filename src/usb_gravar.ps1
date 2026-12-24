@@ -59,7 +59,26 @@ try {
         Say 'MODE|DD'
         exit 0
     }
-    Initialize-Disk -Number $Disk -PartitionStyle $Style
+    Say "Preparando a tabela de partições ($Style)..."
+    # Initialize-Disk only takes a RAW disk, and an erased pendrive may keep an empty MBR/GPT table.
+    try { Update-Disk -Number $Disk } catch {}
+    $after = Get-CheckedDisk; $now = $after.PartitionStyle
+    if ($now -eq 'RAW') {
+        try { Initialize-Disk -Number $Disk -PartitionStyle $Style; $now = $Style }
+        catch {
+            # The RAW may have been stale: only a disk that is still RAW really failed.
+            $failed = $_
+            try { Update-Disk -Number $Disk } catch {}
+            $after = Get-CheckedDisk; $now = $after.PartitionStyle
+            if ($now -eq 'RAW') { throw $failed }
+        }
+    }
+    # Partitions still there: the erase was skipped (stale RAW) or this is another drive. Never write beside them.
+    # $after is not read again after a good Initialize-Disk, which may add a reserved partition of its own.
+    if ($after.PartitionStyle -ne 'RAW' -and $after.NumberOfPartitions -ne 0) {
+        throw "O pendrive ainda tem partições (quantidade: $($after.NumberOfPartitions)) e a gravação parou. Atualize a lista e tente de novo."
+    }
+    if ($now -ne $Style) { Set-Disk -Number $Disk -PartitionStyle $Style }
     # FAT32 (needed for UEFI) is limited to 32 GB by Windows' formatter.
     $part = [int64][Math]::Floor([Math]::Min($d.Size - 16MB, 32GB) / 1MB) * 1MB
     if ($Style -eq 'MBR') { $p = New-Partition -DiskNumber $Disk -Size $part -IsActive -AssignDriveLetter }
