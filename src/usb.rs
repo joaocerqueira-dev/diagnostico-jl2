@@ -200,7 +200,7 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
         }
     }
     say(format!("Baixando {name} ({}) para {}...", gb(total), dir.display()));
-    let tmp = path.with_extension("iso.parcial");
+    let tmp = partial_path(&path);
     // Deletes the half-written file on every early return (error, cancel or panic).
     let mut partial = Partial(Some(tmp.clone()));
     // Streams 1 MiB at a time straight to disk: memory use stays flat whatever the ISO size.
@@ -234,11 +234,25 @@ fn download(d: &Distro, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Co
     if sha256_hex(h) != hash {
         return Err("O arquivo baixado está corrompido (SHA-256 não confere). Tente de novo.".into());
     }
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&tmp, &path).map_err(|e| format!("Não foi possível finalizar o arquivo: {e}"))?;
-    partial.0 = None;
+    {
+        // Under the lock Cancel uses: a canceled download can't replace the ISO that the next job is already using.
+        let _j = lk(job);
+        if stop.load(Relaxed) {
+            return Err("Download cancelado.".into());
+        }
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path).map_err(|e| format!("Não foi possível finalizar o arquivo: {e}"))?;
+        partial.0 = None;
+    }
     say(format!("Download concluído e conferido: {}", path.display()));
     Ok(path)
+}
+
+/// Temporary name of a download, never the same twice: a canceled one may still be holding its file.
+/// The count restarts with the program, so what a crash left behind is overwritten instead of piling up.
+fn partial_path(iso: &std::path::Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    iso.with_extension(format!("iso.{}.parcial", N.fetch_add(1, Relaxed)))
 }
 
 /// Removes a temporary download unless it was kept (`.0 = None`).
@@ -317,10 +331,62 @@ fn list_usbs() -> Vec<Usb> {
     vec![]
 }
 
+/// Kills `child` and, on Windows, everything it started (robocopy, DISM); returns when `child` is gone.
+#[cfg(any(windows, all(test, unix)))]
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill(); // in case taskkill is missing or failed
+    let _ = child.wait();
+}
+
+/// Hands each line `child` prints to `line` until it closes its output. Returns false when `stop` came first,
+/// with the process tree already killed. The output is read on another thread, so a program that stays silent
+/// (DISM, for minutes) doesn't hide the cancel. That thread is never waited for: it ends when the pipe closes,
+/// and a grandchild still holding the pipe can't lock us here.
+#[cfg(any(windows, all(test, unix)))]
+fn follow(child: &mut std::process::Child, stop: &AtomicBool, mut line: impl FnMut(String)) -> bool {
+    use std::io::BufRead;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let Some(out) = child.stdout.take() else { return true };
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(out);
+        let mut bytes = Vec::new();
+        // Byte lines + lossy UTF-8: one odd character from a tool must not stop the reading (and hang the child).
+        while reader.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
+            if tx.send(String::from_utf8_lossy(&bytes).trim().to_string()).is_err() {
+                break;
+            }
+            bytes.clear();
+        }
+    });
+    loop {
+        if stop.load(Relaxed) {
+            kill_tree(child);
+            return false;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            Ok(l) => line(l),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
 /// Erases the drive and writes the ISO: Windows ISOs are copied to a FAT32 partition, others raw-written.
 #[cfg(windows)]
 fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
-    use std::io::BufRead;
     let q = |s: &str| s.replace('\'', "''");
     let script = format!(
         "$Disk = {}; $Size = {}; $Iso = '{}'; $Style = '{}'\n{}",
@@ -347,12 +413,7 @@ fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>,
     let mut raw = false;
     let mut ok = false;
     let mut failure: Option<String> = None;
-    let mut reader = std::io::BufReader::new(child.stdout.take().ok_or("Sem saída do PowerShell")?);
-    let mut bytes = Vec::new();
-    // Byte lines + lossy UTF-8: one odd character from a tool must not stop the reading (and hang the child).
-    while reader.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
-        let line = String::from_utf8_lossy(&bytes).trim().to_string();
-        bytes.clear();
+    let ended = follow(&mut child, stop, |line| {
         let mut j = lk(job);
         if let Some(st) = line.strip_prefix("STEP|") {
             j.step = st.parse().unwrap_or(j.step);
@@ -368,19 +429,24 @@ fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>,
         }
         drop(j);
         ctx.request_repaint();
-        if stop.load(Relaxed) {
-            let _ = child.kill();
-            break;
-        }
+    });
+    if !ended {
+        // robocopy killed a moment before the script looks like success to it (code 1), and it may have started DISM
+        // after taskkill listed the tree. The script is gone now, so nothing new can appear after this sweep.
+        // Then the ISO, which the killed script couldn't close.
+        let _ = super::run_ps(&format!(
+            "Get-WmiObject Win32_Process -Filter \"ParentProcessId={} AND (Name='robocopy.exe' OR Name='dism.exe')\" | ForEach-Object {{ taskkill /T /F /PID $_.ProcessId 2>&1 | Out-Null }}
+Dismount-DiskImage -ImagePath '{}' -ErrorAction SilentlyContinue | Out-Null",
+            child.id(),
+            q(&iso.display().to_string())
+        ));
+        return Err("Gravação cancelada.".into());
     }
     let status = child.wait();
     let err_text = stderr.join().unwrap_or_default();
     let err_tail: String = err_text.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
     if !err_tail.is_empty() {
         lk(job).log.push(format!("PowerShell: {err_tail}"));
-    }
-    if stop.load(Relaxed) {
-        return Err("Cancelado. O pendrive pode ter ficado incompleto: formate-o antes de usar.".into());
     }
     if let Some(e) = failure {
         return Err(e);
@@ -423,7 +489,7 @@ fn raw_write(iso: &std::path::Path, usb: &Usb, job: &Arc<Mutex<Job>>, stop: &Ato
     dev.seek(SeekFrom::Start(BLOCK as u64)).map_err(|e| e.to_string())?;
     loop {
         if stop.load(Relaxed) {
-            return Err("Gravação cancelada. O pendrive ficou incompleto: formate-o antes de usar.".into());
+            return Err("Gravação cancelada.".into());
         }
         let n = read_full(&mut src, &mut buf)?;
         if n == 0 {
@@ -472,8 +538,48 @@ pub(super) fn open_url(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
 }
 
+/// From here on the drive is erased. Cancel uses the same lock, so either it came first and this refuses,
+/// or it finds step 1 and waits for the worker.
+fn enter_erase(job: &Mutex<Job>, stop: &AtomicBool) -> Result<(), String> {
+    let mut j = lk(job);
+    if stop.load(Relaxed) {
+        return Err("Gravação cancelada.".into());
+    }
+    j.step = 1;
+    Ok(())
+}
+
+/// The worker's last act. A canceled job never ends as done, even if the work got to the end.
+fn finish(job: &Mutex<Job>, stop: &AtomicBool, res: Result<(), String>, download_only: bool) {
+    let mut j = lk(job);
+    if let Err(e) = &res {
+        j.log.push(format!("ERRO: {e}"));
+    }
+    j.error = match res {
+        _ if stop.load(Relaxed) && j.step == 0 => Some("Cancelado.".into()),
+        _ if stop.load(Relaxed) => Some("Cancelado. O pendrive pode ter ficado incompleto: formate-o antes de usar.".into()),
+        res => res.err(),
+    };
+    if j.error.is_none() && !download_only {
+        j.step = 3;
+    }
+    j.finished = true;
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 impl UsbTab {
+    fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished)
+    }
+
     fn start(&mut self, ctx: &egui::Context, download_only: bool) {
+        // Whatever the screen allows, never two jobs on the same drive.
+        if self.busy() {
+            return;
+        }
         let job = Arc::new(Mutex::new(Job { iso: self.iso.clone(), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         let (j, s, c) = (job.clone(), stop.clone(), ctx.clone());
@@ -493,7 +599,7 @@ impl UsbTab {
                 }
                 let usb = usb.as_ref().ok_or("Escolha o pendrive.")?;
                 precheck_write(&iso, usb)?;
-                lk(&j).step = 1;
+                enter_erase(&j, &s)?;
                 write_usb(&iso, usb, gpt, &j, &s, &c)
             };
             // A bug in the worker becomes an error message instead of closing the program.
@@ -501,18 +607,7 @@ impl UsbTab {
                 let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
                 Err(format!("Erro interno inesperado: {why}"))
             });
-            let mut jj = lk(&j);
-            if !s.load(Relaxed) {
-                match res {
-                    Ok(()) if !download_only => jj.step = 3,
-                    Ok(()) => {}
-                    Err(e) => {
-                        jj.log.push(format!("ERRO: {e}"));
-                        jj.error = Some(e);
-                    }
-                }
-            }
-            jj.finished = true;
+            finish(&j, &s, res, download_only);
             c.request_repaint();
         });
         self.job = Some((job, stop, Instant::now(), download_only, source));
@@ -523,6 +618,22 @@ impl UsbTab {
         let s = slot.clone();
         std::thread::spawn(move || *lk(&s) = Some(list_usbs()));
         self.listing = Some(slot);
+    }
+
+    /// Asks the worker to stop. Only a download frees the screen right away.
+    fn cancel(&self) {
+        let Some((j, s, ..)) = &self.job else { return };
+        let mut j = lk(j);
+        if j.finished {
+            return;
+        }
+        s.store(true, Relaxed);
+        // Still downloading: the screen doesn't wait for a stalled network read, because `enter_erase` stops the
+        // worker before it touches the drive. After that only the worker knows when the drive is free.
+        if j.step == 0 {
+            j.error = Some("Cancelado.".into());
+            j.finished = true;
+        }
     }
 
     /// Takes the ISO of the finished job, but only while the system it was started for is still the chosen one.
@@ -538,7 +649,7 @@ impl UsbTab {
     /// What `start` will write: the ISO file, or the system still to be downloaded.
     fn image_name(&self) -> Option<String> {
         match (&self.iso, self.source) {
-            (Some(iso), _) => Some(iso.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            (Some(iso), _) => Some(file_name(iso)),
             (None, Source::Linux(i)) => Some(format!("{} (ainda será baixado)", DISTROS[i].name)),
             _ => None,
         }
@@ -559,7 +670,8 @@ impl UsbTab {
         if self.listing.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
-        let busy = self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished);
+        let busy = self.busy();
+        let canceling = busy && self.job.as_ref().is_some_and(|(_, s, ..)| s.load(Relaxed));
         self.adopt_iso();
 
         let ready = self.iso.is_some() || matches!(self.source, Source::Linux(_));
@@ -567,7 +679,7 @@ impl UsbTab {
         let mut cancel = false;
         tema::page_header(ui, "Pendrive de instalação", "Baixe o Windows ou Linux e crie um pendrive bootável (UEFI e Legacy)", |ui| {
             if busy {
-                cancel = ui.add(tema::danger("stop", "Cancelar")).clicked();
+                cancel = ui.add_enabled(!canceling, tema::danger("stop", if canceling { "Cancelando..." } else { "Cancelar" })).clicked();
             } else {
                 create = ui.add_enabled(cfg!(windows) && super::is_admin() && ready && self.usb.is_some(), tema::danger("usb", "Criar pendrive bootável")).clicked();
             }
@@ -578,13 +690,7 @@ impl UsbTab {
             super::admin_notice(ui, "Para formatar e gravar o pendrive é preciso permissão de administrador.", 4);
         }
         if cancel {
-            if let Some((j, s, ..)) = &self.job {
-                s.store(true, Relaxed);
-                // The worker cleans up on its own; the screen doesn't wait for a stalled network read.
-                let mut j = lk(j);
-                j.error = Some("Cancelado.".into());
-                j.finished = true;
-            }
+            self.cancel();
         }
         if create {
             self.confirm = true;
@@ -661,7 +767,7 @@ impl UsbTab {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     tema::inline(ui, "circle-check", p.success);
-                    ui.add(egui::Label::new(RichText::new(iso.file_name().unwrap_or_default().to_string_lossy()).family(tema::semi())).truncate());
+                    ui.add(egui::Label::new(RichText::new(file_name(iso)).family(tema::semi())).truncate());
                 });
             }
         });
@@ -740,7 +846,7 @@ impl UsbTab {
     /// Stepper, progress bar and log of the running (or last) job.
     fn progress(&mut self, ui: &mut egui::Ui) {
         let p = tema::c();
-        let Some((job, _, t0, download_only, _)) = &self.job else { return };
+        let Some((job, stop, t0, download_only, _)) = &self.job else { return };
         let j = lk(job);
         tema::card(true).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -754,10 +860,18 @@ impl UsbTab {
                     ui.add(egui::Label::new(RichText::new(e).color(p.danger).family(tema::semi())).wrap());
                 } else if j.finished {
                     tema::inline(ui, "circle-check", p.success);
-                    ui.label(RichText::new(if *download_only { "ISO pronta. Agora escolha o pendrive." } else { "Pendrive bootável pronto! Já pode remover e usar." }).family(tema::bold()));
+                    let msg = if *download_only {
+                        // The person may have chosen another system since.
+                        let next = if j.iso == self.iso { " Agora escolha o pendrive." } else { "" };
+                        format!("ISO pronta: {}.{next}", j.iso.as_deref().map(file_name).unwrap_or_default())
+                    } else {
+                        "Pendrive bootável pronto! Já pode remover e usar.".into()
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).family(tema::bold())).wrap());
                 } else {
                     ui.add(egui::Spinner::new().color(p.accent));
-                    ui.label(RichText::new(j.log.last().cloned().unwrap_or("Iniciando...".into())).family(tema::semi()));
+                    let now = if stop.load(Relaxed) { "Cancelando..." } else { j.log.last().map_or("Iniciando...", |l| l) };
+                    ui.label(RichText::new(now).family(tema::semi()));
                 }
             });
             if !j.finished && j.total > 0 && (j.step == 0 || j.step == 2) {
@@ -863,21 +977,27 @@ fn iso_is_only_adopted_by_the_system_it_was_downloaded_for() {
     }
 }
 
-/// Draws the real screen with the confirmation open and returns every text on it.
+/// Draws a screen without a window and returns every text on it, one per line.
 #[cfg(test)]
-fn confirm_texts(t: &mut UsbTab) -> String {
-    let usb = Usb { n: 1, name: "Kingston".into(), size: 8 << 30, letters: "E:".into(), labels: String::new() };
-    (t.usbs, t.usb, t.confirm) = (Some(vec![usb.clone()]), Some(usb), true);
+pub(super) fn screen_texts(mut screen: impl FnMut(&mut egui::Ui)) -> String {
     let ctx = egui::Context::default();
     tema::apply(&ctx);
     let mut out = String::new();
-    // The modal measures itself on the first frame and only paints on the next ones.
+    // A modal measures itself on the first frame and only paints on the next ones.
     for _ in 0..3 {
-        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| t.ui(ui));
+        let mut frame = ctx.run_ui(egui::RawInput::default(), &mut screen);
         frame.textures_delta.clear();
         out = frame.shapes.iter().filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.text().to_string() + "\n") } else { None }).collect();
     }
     out
+}
+
+/// The texts of the real screen with the confirmation open.
+#[cfg(test)]
+fn confirm_texts(t: &mut UsbTab) -> String {
+    let usb = Usb { n: 1, name: "Kingston".into(), size: 8 << 30, letters: "E:".into(), labels: String::new() };
+    (t.usbs, t.usb, t.confirm) = (Some(vec![usb.clone()]), Some(usb), true);
+    screen_texts(|ui| t.ui(ui))
 }
 
 #[test]
@@ -887,7 +1007,7 @@ fn confirmation_names_the_image_to_be_written() {
     // Same finished job, but now Debian is chosen and still has to be downloaded.
     (t.source, t.iso) = (Source::Linux(2), None);
     let texts = confirm_texts(&mut t);
-    assert!(texts.contains("Será gravado: Debian") && !texts.contains("ubuntu-26.04"), "{texts}");
+    assert!(texts.contains("Será gravado: Debian"), "{texts}");
 }
 
 #[test]
@@ -895,6 +1015,121 @@ fn iso_of_a_failed_job_is_never_adopted() {
     let mut t = tab_after_job(Source::Linux(0), "ubuntu.iso", Some("Cancelado."));
     t.adopt_iso();
     assert_eq!(t.iso, None);
+}
+
+#[test]
+fn iso_of_an_unfinished_job_is_never_adopted() {
+    let mut t = tab_after_job(Source::Linux(0), "ubuntu.iso", None);
+    lk(&t.job.as_ref().unwrap().0).finished = false;
+    t.adopt_iso();
+    assert_eq!(t.iso, None);
+}
+
+#[test]
+fn start_remembers_the_chosen_system() {
+    // No ISO chosen: the worker ends right away, without touching the network.
+    let mut t = UsbTab { source: Source::Windows10, ..Default::default() };
+    t.start(&egui::Context::default(), true);
+    assert!(t.job.as_ref().unwrap().4 == Source::Windows10);
+}
+
+/// The running job of a tab, in the given step, with nobody working on it.
+#[cfg(test)]
+fn tab_in_step(step: usize) -> UsbTab {
+    let t = tab_after_job(Source::Linux(0), "ubuntu.iso", None);
+    {
+        let mut j = lk(&t.job.as_ref().unwrap().0);
+        (j.finished, j.step) = (false, step);
+    }
+    t
+}
+
+/// Regression: a download canceled on the screen went on to erase the drive.
+#[test]
+fn canceled_download_never_erases_the_drive() {
+    let t = tab_in_step(0);
+    t.cancel();
+    let (job, stop, ..) = t.job.as_ref().unwrap();
+    assert!(lk(job).finished, "a stalled download must not hold the screen");
+    assert!(enter_erase(job, stop).is_err());
+    assert_eq!(lk(job).step, 0);
+    // The worker ends later, even with good news: still canceled.
+    finish(job, stop, Ok(()), false);
+    {
+        let j = lk(job);
+        assert_eq!((j.step, j.error.as_deref()), (0, Some("Cancelado.")));
+    }
+    // Without Cancel it goes on.
+    let t = tab_in_step(0);
+    let (job, stop, ..) = t.job.as_ref().unwrap();
+    assert!(enter_erase(job, stop).is_ok());
+    assert_eq!(lk(job).step, 1);
+}
+
+/// Regression: Cancel released the screen with the old write still running on the drive.
+#[test]
+fn canceled_write_holds_the_screen_until_the_worker_ends() {
+    for (step, res) in [(1, Ok(())), (2, Err("Erro ao gravar no pendrive".to_string()))] {
+        let mut t = tab_in_step(step);
+        t.cancel();
+        let texts = screen_texts(|ui| t.ui(ui));
+        assert!(texts.contains("Cancelando..."), "{texts}");
+        // Nothing else may start meanwhile.
+        let running = t.job.as_ref().unwrap().0.clone();
+        t.start(&egui::Context::default(), true);
+        let (job, stop, ..) = t.job.as_ref().unwrap();
+        assert!(Arc::ptr_eq(job, &running) && !lk(job).finished);
+        finish(job, stop, res, false);
+        let j = lk(job);
+        assert!(j.finished && j.step != 3 && j.error.as_ref().unwrap().starts_with("Cancelado."), "{:?}", j.error);
+    }
+}
+
+#[test]
+fn canceling_a_finished_job_changes_nothing() {
+    let t = tab_after_job(Source::Linux(0), "ubuntu.iso", None);
+    t.cancel();
+    assert_eq!(lk(&t.job.as_ref().unwrap().0).error, None);
+}
+
+/// Regression: a silent DISM hid the cancel for minutes. The surviving "sleep" keeps the pipes open, like a
+/// grandchild that escaped the kill: it must not lock the worker either.
+#[cfg(unix)]
+#[test]
+fn cancel_ends_a_silent_program() {
+    let sh = |script: &str| std::process::Command::new("sh").args(["-c", script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut lines = vec![];
+    assert!(follow(&mut sh("echo a; echo b"), &stop, |l| lines.push(l)));
+    assert_eq!(lines, ["a", "b"]);
+    let mut child = sh("echo a; sleep 10; echo b");
+    let (s, t0) = (stop.clone(), Instant::now());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        s.store(true, Relaxed);
+    });
+    assert!(!follow(&mut child, &stop, |_| {}));
+    assert!(t0.elapsed().as_secs() < 3, "{:?}", t0.elapsed());
+    assert!(child.try_wait().unwrap().is_some(), "still running");
+}
+
+#[test]
+fn downloads_never_share_the_partial_file() {
+    let iso = std::path::Path::new("/x/ubuntu-26.04-desktop-amd64.iso");
+    let (a, b) = (partial_path(iso), partial_path(iso));
+    assert_ne!(a, b);
+    assert!([a, b].iter().all(|p| p.parent() == iso.parent() && p.extension().unwrap() == "parcial"));
+}
+
+/// The "ISO pronta" card said "now choose the drive" even after another system was chosen.
+#[test]
+fn ready_card_names_the_iso() {
+    let mut t = tab_after_job(Source::Linux(0), "/x/ubuntu-26.04-desktop-amd64.iso", None);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("ISO pronta: ubuntu-26.04-desktop-amd64.iso. Agora escolha o pendrive."), "{texts}");
+    (t.source, t.iso) = (Source::Linux(2), None);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("ISO pronta: ubuntu-26.04-desktop-amd64.iso") && !texts.contains("escolha o pendrive"), "{texts}");
 }
 
 #[test]

@@ -380,6 +380,32 @@ pub(super) fn stop_all() {
     kill_slot(&UPLOAD);
 }
 
+/// Waits for the process put in `slot`; None when `kill_slot` ended it.
+fn wait_slot(slot: &Mutex<Option<std::process::Child>>) -> Option<std::process::ExitStatus> {
+    loop {
+        {
+            let mut g = lk(slot);
+            match g.as_mut()?.try_wait() {
+                Ok(None) => {}
+                ended => {
+                    g.take();
+                    return ended.ok().flatten();
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Runs an rclone upload that Cancel, or closing the app, can end at any moment. Cancel sets `stop` and then empties
+/// the slot: if it did that before the process got here, `stop` is already seen.
+fn track_upload(child: std::process::Child, stop: &AtomicBool) {
+    *lk(&UPLOAD) = Some(child);
+    if stop.load(Relaxed) {
+        kill_slot(&UPLOAD);
+    }
+}
+
 fn port_free() -> bool {
     std::net::TcpListener::bind(("127.0.0.1", AUTH_PORT)).is_ok()
 }
@@ -611,6 +637,9 @@ fn fmt_n(n: u64) -> String {
     out
 }
 
+/// How every message of a canceled backup starts.
+const CANCELED: &str = "Backup cancelado.";
+
 /// Copies `r` into `w` 4 MiB at a time, counting bytes into the job and stopping on cancel.
 fn pump(r: &mut impl Read, w: &mut impl Write, buf: &mut [u8], job: &Mutex<Job>, stop: &AtomicBool, ctx: &egui::Context) -> std::io::Result<u64> {
     let mut n_total = 0;
@@ -671,7 +700,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                 walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
                 for (p, len) in files {
                     if stop.load(Relaxed) {
-                        return Err("Backup cancelado.".into());
+                        return Err(CANCELED.into());
                     }
                     lk(job).current = p.display().to_string();
                     let before = lk(job).done_bytes;
@@ -696,7 +725,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                             written += 1;
                             lk(job).done_files += 1;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err("Backup cancelado.".into()),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(CANCELED.into()),
                         Err(e) => {
                             // A read failure mid-file: drop the half entry and carry on.
                             let _ = z.abort_file();
@@ -714,23 +743,25 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             if check.len() as u64 != written {
                 return Err(format!("Verificação falhou: o .zip tem {} arquivos, eram esperados {written}.", check.len()));
             }
-            Ok(())
+            // Also covers a cancel while the folders were being listed: the list is short, not the whole backup.
+            if stop.load(Relaxed) { Err(CANCELED.into()) } else { Ok(()) }
         })();
         if let Err(e) = res {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            return Err(if e == CANCELED { format!("{CANCELED} O .zip incompleto foi apagado; nada ficou no destino.") } else { e });
         }
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         lk(job).dest = path.display().to_string();
         report_at = dest.join(format!("{base} - relatório.txt"));
     } else {
         let root = dest.join(&base);
+        let canceled = || format!("{CANCELED} O que já foi copiado ficou no destino.");
         for (name, src) in &plan.sources {
             let mut files = Vec::new();
             walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
             for (p, len) in files {
                 if stop.load(Relaxed) {
-                    return Err("Backup cancelado.".into());
+                    return Err(canceled());
                 }
                 lk(job).current = p.display().to_string();
                 let before = lk(job).done_bytes;
@@ -755,7 +786,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                     Ok(()) => lk(job).done_files += 1,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                         let _ = std::fs::remove_file(&to);
-                        return Err("Backup cancelado. O que já foi copiado ficou no destino.".into());
+                        return Err(canceled());
                     }
                     Err(e) => {
                         let _ = std::fs::remove_file(&to);
@@ -764,6 +795,10 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                     }
                 }
             }
+        }
+        // Canceled while the folders were being listed: the list is short, not the whole backup.
+        if stop.load(Relaxed) {
+            return Err(canceled());
         }
         lk(job).dest = root.display().to_string();
         report_at = root.join("Relatório do backup.txt");
@@ -920,6 +955,7 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let mut before = 0u64;
     let mut failure = None;
+    let canceled = || Err(format!("{CANCELED} O que já foi enviado ficou na nuvem; um backup novo começa do zero, em outra pasta."));
     for (name, src) in &plan.sources {
         // Folder size from the same walk, so the bar is right even before rclone's first stats line.
         let (mut size, mut up) = (0u64, Upload::default());
@@ -930,6 +966,9 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         }, &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
         let mut attempt = 0;
         loop {
+            if stop.load(Relaxed) {
+                return canceled();
+            }
             attempt += 1;
             up.last.clear();
             lk(job).phase = format!("Enviando {name}{}", if attempt > 1 { format!(" (tentativa {attempt})") } else { String::new() });
@@ -946,29 +985,24 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                 .map_err(|e| format!("Não foi possível iniciar o envio: {e}"))?;
             let mut r = std::io::BufReader::new(child.stderr.take().ok_or("sem saída do rclone")?);
             // Held globally so closing the app ends the upload too.
-            *lk(&UPLOAD) = Some(child);
+            track_upload(child, stop);
             let mut bytes = Vec::new();
             while r.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
                 let line = String::from_utf8_lossy(&bytes).to_string();
                 bytes.clear();
                 parse_rclone(&line, job, &mut up, before, size);
                 ctx.request_repaint_after(Duration::from_millis(200));
-                if stop.load(Relaxed) {
-                    kill_slot(&UPLOAD);
-                    break;
-                }
             }
-            let child = lk(&UPLOAD).take();
-            let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code()).unwrap_or(-1);
+            let code = wait_slot(&UPLOAD).and_then(|s| s.code()).unwrap_or(-1);
             if stop.load(Relaxed) {
-                return Err("Backup cancelado. O que já foi enviado ficou na nuvem; um backup novo começa do zero, em outra pasta.".into());
+                return canceled();
             }
             let next = after_exit(code, attempt);
             if next == Next::Retry {
                 lk(job).phase = format!("Sem conexão. Tentando de novo em 30 s... ({})", up.last);
                 for _ in 0..30 {
                     if stop.load(Relaxed) {
-                        return Err("Backup cancelado.".into());
+                        return canceled();
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -991,7 +1025,13 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     lk(job).dest = format!("{} › JL2-Backup/{base}", plan.provider.label());
     std::fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
     std::fs::write(&local_report, report(&lk(job))).map_err(|e| e.to_string())?;
-    let _ = rclone().arg("copyto").arg(&local_report).arg(format!("{root}/Relatório do backup.txt")).status();
+    if let Ok(child) = rclone().arg("copyto").arg(&local_report).arg(format!("{root}/Relatório do backup.txt")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        track_upload(child, stop);
+        wait_slot(&UPLOAD);
+    }
+    if stop.load(Relaxed) {
+        return canceled();
+    }
     lk(job).report = Some(local_report);
     let sent = lk(job).done_files;
     cloud_end(sent, failure)
@@ -1014,6 +1054,17 @@ fn report(j: &Job) -> String {
         }
     }
     s
+}
+
+/// The worker's last act. A canceled backup never ends as done, even if the copy got to the end.
+fn finish(job: &Mutex<Job>, stop: &AtomicBool, res: Result<(), String>) {
+    let mut j = lk(job);
+    j.error = match res {
+        Ok(()) if stop.load(Relaxed) => Some(format!("{CANCELED} O que já foi salvo ficou no destino.")),
+        Err(e) if stop.load(Relaxed) && !e.starts_with(CANCELED) => Some(format!("{CANCELED} {e}")),
+        res => res.err(),
+    };
+    j.finished = true;
 }
 
 // ---------- screen ----------
@@ -1081,14 +1132,24 @@ impl Backup {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|p| {
                 Err(format!("Erro interno inesperado: {}", p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default()))
             });
-            let mut jj = lk(&j);
-            if let Err(e) = res {
-                jj.error = Some(e);
-            }
-            jj.finished = true;
+            finish(&j, &s, res);
             c.request_repaint();
         });
         self.job = Some((job, stop, Instant::now()));
+    }
+
+    /// Only asks: the worker marks the job finished once it really stopped, saying what was left behind.
+    fn cancel(&self) {
+        let Some((j, s, _)) = &self.job else { return };
+        {
+            let j = lk(j);
+            if j.finished {
+                return;
+            }
+            s.store(true, Relaxed);
+        }
+        // An rclone waiting for the network prints nothing: end it here instead of at its next line.
+        kill_slot(&UPLOAD);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -1113,6 +1174,7 @@ impl Backup {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
         let busy = self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished);
+        let canceling = busy && self.job.as_ref().is_some_and(|(_, s, _)| s.load(Relaxed));
         let any = self.folders.iter().flatten().any(|f| f.on);
         let ready_dest = match self.mode {
             Mode::Local => self.dest.is_some(),
@@ -1123,7 +1185,7 @@ impl Backup {
         let mut cancel = false;
         tema::page_header(ui, "Backup antes de formatar", "Salve seus arquivos em outro disco, pendrive ou na nuvem", |ui| {
             if busy {
-                cancel = ui.add(tema::danger("stop", "Cancelar")).clicked();
+                cancel = ui.add_enabled(!canceling, tema::danger("stop", if canceling { "Cancelando..." } else { "Cancelar" })).clicked();
             } else {
                 go = ui.add_enabled(any && ready_dest && scanned && self.conn.is_none(), tema::primary("cloud-upload", "Iniciar backup")).clicked();
             }
@@ -1132,12 +1194,7 @@ impl Backup {
             self.start(ui.ctx());
         }
         if cancel {
-            if let Some((j, s, _)) = &self.job {
-                s.store(true, Relaxed);
-                let mut j = lk(j);
-                j.error = Some("Backup cancelado.".into());
-                j.finished = true;
-            }
+            self.cancel();
         }
 
         egui::ScrollArea::vertical().id_salt("backup").show(ui, |ui| {
@@ -1356,14 +1413,14 @@ impl Backup {
 
     fn progress(&mut self, ui: &mut egui::Ui) {
         let p = tema::c();
-        let Some((job, _, t0)) = &self.job else { return };
+        let Some((job, stop, t0)) = &self.job else { return };
         let j = lk(job);
         tema::card(true).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !j.finished {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().color(p.accent));
-                    ui.label(RichText::new(&j.phase).family(tema::bold()));
+                    ui.label(RichText::new(if stop.load(Relaxed) { "Cancelando..." } else { &j.phase }).family(tema::bold()));
                 });
                 ui.add_space(8.0);
                 let frac = if j.total_bytes > 0 { j.done_bytes as f32 / j.total_bytes as f32 } else { 0.0 };
@@ -1584,6 +1641,94 @@ fn run_backup(folders: Vec<Folder>, dest: &Path, zip: bool) -> Job {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::mem::take(&mut *lk(&job))
+}
+
+/// Regression: Cancel said "finished" with the copy still running.
+#[test]
+fn canceled_backup_holds_the_screen_until_the_worker_ends() {
+    for (res, want) in [
+        (Ok(()), "Backup cancelado."),
+        (Err("Backup cancelado. O que já foi copiado ficou no destino.".to_string()), "Backup cancelado. O que já foi copiado ficou no destino."),
+        (Err("disco cheio".into()), "Backup cancelado. disco cheio"),
+    ] {
+        let mut b = Backup::default();
+        (b.folders, b.job) = (Some(vec![]), Some((Default::default(), Default::default(), Instant::now())));
+        b.cancel();
+        let texts = super::usb::screen_texts(|ui| b.ui(ui));
+        assert!(texts.contains("Cancelando..."), "{texts}");
+        let (job, stop, _) = b.job.as_ref().unwrap();
+        assert!(!lk(job).finished && lk(job).error.is_none());
+        finish(job, stop, res);
+        assert!(lk(job).finished);
+        assert!(lk(job).error.as_ref().unwrap().starts_with(want), "{:?}", lk(job).error);
+    }
+}
+
+/// An rclone that prints nothing (waiting for the network) ends with Cancel, before or after it's being tracked.
+#[cfg(unix)]
+#[test]
+fn cancel_ends_a_silent_upload() {
+    let sleep = || Command::new("sleep").arg("20").spawn().unwrap();
+    let mut b = Backup::default();
+    b.job = Some((Default::default(), Default::default(), Instant::now()));
+    let stop = b.job.as_ref().unwrap().1.clone();
+    track_upload(sleep(), &stop);
+    b.cancel();
+    // Checked at once: other tests closing a `Backup` empty the slot too.
+    assert!(lk(&UPLOAD).is_none());
+    track_upload(sleep(), &stop);
+    assert!(lk(&UPLOAD).is_none());
+}
+
+/// The real worker: when it says "finished" nothing is half-written and it isn't a finished backup.
+#[test]
+fn canceled_local_backup_ends_as_canceled() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-cancel-{}", std::process::id()));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // Sparse where the system allows it; big enough to still be copying when Cancel comes.
+    std::fs::File::create(src.join("big.bin")).unwrap().set_len(1 << 30).unwrap();
+    for zip in [false, true] {
+        let dst = root.join(format!("dst-{zip}"));
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut b = Backup::default();
+        (b.folders, b.dest, b.zip) = (Some(vec![Folder::new("Docs".into(), src.clone(), true)]), Some(dst.clone()), zip);
+        b.start(&egui::Context::default());
+        let job = b.job.as_ref().unwrap().0.clone();
+        let t0 = Instant::now();
+        let wait = |ready: &dyn Fn(&Job) -> bool| {
+            while !ready(&lk(&job)) {
+                assert!(t0.elapsed() < Duration::from_secs(30), "zip={zip}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(&|j| j.done_bytes > 0);
+        b.cancel();
+        wait(&|j| j.finished);
+        let mut left = vec![];
+        walk(&dst, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_, _| {});
+        let j = lk(&job);
+        assert!(j.error.as_ref().unwrap().starts_with("Backup cancelado. "), "{:?}", j.error);
+        assert_eq!((left, j.done_files, &j.report), (Vec::<PathBuf>::new(), 0, &None), "zip={zip}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Cancel while the folders are still being listed used to leave a short list, taken for the whole backup.
+#[test]
+fn backup_canceled_while_listing_is_not_a_backup() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-list-{}", std::process::id()));
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a.txt"), "a").unwrap();
+    for zip in [false, true] {
+        let plan = Plan { sources: vec![("Docs".into(), src.clone())], total_bytes: 1, total_files: 1, mode: Mode::Local, dest: Some(dst.clone()), zip, provider: Provider::OneDrive, bucket: String::new() };
+        let res = run_local(&plan, &Default::default(), &AtomicBool::new(true), &egui::Context::default());
+        assert!(res.is_err_and(|e| e.starts_with("Backup cancelado.")), "zip={zip}");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "zip={zip}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A link to a folder: a symlink here, a junction on Windows (needs no administrator rights).
