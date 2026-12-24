@@ -600,12 +600,22 @@ struct Job {
     done_bytes: u64,
     total_bytes: u64,
     done_files: u64,
+    /// Size of the `done_files`; `done_bytes` also counts what was skipped, for the progress bar.
+    saved_bytes: u64,
     total_files: u64,
     skipped: Vec<(String, String)>,
     finished: bool,
     error: Option<String>,
+    /// Where the backup is. Empty while nothing would be left there (a .zip still being written).
     dest: String,
     report: Option<PathBuf>,
+}
+
+impl Job {
+    /// Files and bytes that are really at the destination.
+    fn saved(&self) -> (u64, u64) {
+        if self.dest.is_empty() { (0, 0) } else { (self.done_files, self.saved_bytes) }
+    }
 }
 
 struct Plan {
@@ -619,10 +629,67 @@ struct Plan {
     bucket: String,
 }
 
-fn stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+/// Name of the backup started at `t` (since 1970). Local ones still go through `claim`; the cloud can't be asked
+/// cheaply whether a name is taken, so there the milliseconds make it unique.
+fn backup_name(t: Duration, mode: Mode) -> String {
+    let secs = t.as_secs();
     let (y, m, d) = super::civil((secs / 86400) as i64);
-    format!("{y}-{m:02}-{d:02} {:02}h{:02}", secs % 86400 / 3600, secs % 3600 / 60)
+    let ms = if mode == Mode::Cloud { format!("-{:03}", t.subsec_millis()) } else { String::new() };
+    format!("Backup JL2 - {} - {y}-{m:02}-{d:02} {:02}h{:02}m{:02}{ms}", super::host_name(), secs % 86400 / 3600, secs % 3600 / 60, secs % 60)
+}
+
+fn since_1970() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Creates "base", or "base (2)", "base (3)"... when taken. `create` must fail with `AlreadyExists` instead of
+/// reusing what is there: checking first and creating later would let two backups pick the same name.
+fn claim<T>(base: &str, mut create: impl FnMut(&str) -> std::io::Result<T>) -> std::io::Result<(String, T)> {
+    let mut i = 1;
+    loop {
+        let name = if i == 1 { base.to_string() } else { format!("{base} ({i})") };
+        match create(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => i += 1,
+            r => return r.map(|t| (name, t)),
+        }
+    }
+}
+
+/// Creates the temporary file of the .zip `name`. Whoever holds it owns the name, so only then it's checked that
+/// no finished backup has it (a finished one has already given up its temporary file).
+fn claim_zip(dest: &Path, name: &str) -> std::io::Result<std::fs::File> {
+    let tmp = dest.join(format!("{name}.zip.parcial"));
+    let f = std::fs::File::create_new(&tmp)?;
+    let taken = [".zip", " - relatório.txt"].iter().try_fold(false, |t, end| Ok(t || dest.join(format!("{name}{end}")).try_exists()?));
+    if let Ok(false) = taken {
+        return Ok(f);
+    }
+    drop(f);
+    let _ = std::fs::remove_file(&tmp);
+    taken.and(Err(std::io::ErrorKind::AlreadyExists.into()))
+}
+
+/// Removes the empty folders in `dir`, and `dir` itself if nothing is left. Never deletes a file.
+fn remove_empty(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Free space required beyond the size of the files.
+const MARGIN: u64 = 200 << 20;
+
+/// `gb`, but in MB below 1 GB.
+fn size(b: u64) -> String {
+    if b < 1 << 30 { format!("{:.0} MB", b as f64 / 1_048_576.0) } else { gb(b) }
+}
+
+/// What a backup of `bytes` needs at the destination, in words.
+fn needed(bytes: u64, zip: bool) -> String {
+    format!("{} + {} de folga{}", size(bytes), size(MARGIN), if zip { ", contando os arquivos sem compactar" } else { "" })
 }
 
 fn fmt_n(n: u64) -> String {
@@ -678,20 +745,20 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         }
     }
     if let Some(free) = free_space(&dest) {
-        if free < plan.total_bytes + (200 << 20) {
-            return Err(format!("Espaço insuficiente no destino: o backup tem {} e há {} livres.", gb(plan.total_bytes), gb(free)));
+        if free < plan.total_bytes + MARGIN {
+            return Err(format!("Espaço insuficiente no destino: há {} livres e o backup precisa de {}.", size(free), needed(plan.total_bytes, plan.zip)));
         }
     }
-    let base = format!("Backup JL2 - {} - {}", super::host_name(), stamp());
+    let base = backup_name(since_1970(), Mode::Local);
     let mut buf = vec![0u8; CHUNK];
     let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let skip = |p: &Path, why: String| lk(job).skipped.push((p.display().to_string(), why));
     let report_at;
 
     if plan.zip {
+        let (base, f) = claim(&base, |name| claim_zip(&dest, name)).map_err(|e| format!("Não foi possível criar o arquivo no destino: {e}"))?;
         let path = dest.join(format!("{base}.zip"));
         let tmp = dest.join(format!("{base}.zip.parcial"));
-        let f = std::fs::File::create(&tmp).map_err(|e| format!("Não foi possível criar o arquivo no destino: {e}"))?;
         let mut z = zip::ZipWriter::new(std::io::BufWriter::with_capacity(CHUNK, f));
         let mut written = 0u64;
         let res = (|| -> Result<(), String> {
@@ -721,9 +788,11 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                     }
                     z.start_file(format!("{name}/{rel}"), opt).map_err(|e| format!("Erro no arquivo .zip: {e}"))?;
                     match pump(&mut r, &mut z, &mut buf, job, stop, ctx) {
-                        Ok(_) => {
+                        Ok(n) => {
                             written += 1;
-                            lk(job).done_files += 1;
+                            let mut j = lk(job);
+                            j.done_files += 1;
+                            j.saved_bytes += n;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(CANCELED.into()),
                         Err(e) => {
@@ -750,12 +819,21 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             let _ = std::fs::remove_file(&tmp);
             return Err(if e == CANCELED { format!("{CANCELED} O .zip incompleto foi apagado; nada ficou no destino.") } else { e });
         }
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            // Complete and checked: worth keeping, whatever its name.
+            lk(job).dest = tmp.display().to_string();
+            return Err(format!("O .zip ficou completo, mas com o nome provisório (termina em .parcial): {e}"));
+        }
         lk(job).dest = path.display().to_string();
         report_at = dest.join(format!("{base} - relatório.txt"));
     } else {
+        let (base, ()) = claim(&base, |name| std::fs::create_dir(dest.join(name))).map_err(|e| format!("Não foi possível criar a pasta no destino: {e}"))?;
         let root = dest.join(&base);
-        let canceled = || format!("{CANCELED} O que já foi copiado ficou no destino.");
+        lk(job).dest = root.display().to_string();
+        let canceled = || {
+            remove_empty(&root);
+            format!("{CANCELED} {}", if lk(job).done_files == 0 { "Nada ficou no destino." } else { "O que já foi copiado ficou no destino." })
+        };
         for (name, src) in &plan.sources {
             let mut files = Vec::new();
             walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
@@ -766,12 +844,15 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                 lk(job).current = p.display().to_string();
                 let before = lk(job).done_bytes;
                 let to = root.join(name).join(p.strip_prefix(src).unwrap_or(&p));
-                let res = (|| -> std::io::Result<()> {
+                // Only what was created here may be deleted: names that differ just in case can meet on the destination.
+                let mut created = false;
+                let res = (|| -> std::io::Result<u64> {
                     let mut r = std::fs::File::open(&p)?;
                     if let Some(d) = to.parent() {
                         std::fs::create_dir_all(d)?;
                     }
-                    let mut w = std::fs::File::create(&to)?;
+                    let mut w = std::fs::File::create_new(&to)?;
+                    created = true;
                     let n = pump(&mut r, &mut w, &mut buf, job, stop, ctx)?;
                     // Verification: what was written is what was there.
                     if n != len || w.metadata()?.len() != n {
@@ -780,16 +861,19 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
                     if let Ok(t) = std::fs::metadata(&p).and_then(|m| m.modified()) {
                         let _ = w.set_modified(t);
                     }
-                    Ok(())
+                    Ok(n)
                 })();
+                if created && res.is_err() {
+                    let _ = std::fs::remove_file(&to);
+                }
                 match res {
-                    Ok(()) => lk(job).done_files += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        let _ = std::fs::remove_file(&to);
-                        return Err(canceled());
+                    Ok(n) => {
+                        let mut j = lk(job);
+                        j.done_files += 1;
+                        j.saved_bytes += n;
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(canceled()),
                     Err(e) => {
-                        let _ = std::fs::remove_file(&to);
                         skip(&p, format!("em uso ou sem permissão: {e}"));
                         lk(job).done_bytes = before + len;
                     }
@@ -800,11 +884,10 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         if stop.load(Relaxed) {
             return Err(canceled());
         }
-        lk(job).dest = root.display().to_string();
         report_at = root.join("Relatório do backup.txt");
     }
-    let text = report(&lk(job));
-    std::fs::write(&report_at, text).map_err(|e| format!("Backup feito, mas o relatório não foi salvo: {e}"))?;
+    let text = report(&lk(job), &plan.sources);
+    std::fs::File::create_new(&report_at).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("Backup feito, mas o relatório não foi salvo: {e}"))?;
     lk(job).report = Some(report_at);
     Ok(())
 }
@@ -814,8 +897,8 @@ const UNCONFIRMED: &str = "o envio não confirmou este arquivo";
 /// One source folder being sent, through all its attempts. Names are relative to it, with "/".
 #[derive(Default)]
 struct Upload {
-    /// Files `walk` found that rclone hasn't confirmed yet.
-    pending: std::collections::BTreeSet<String>,
+    /// Files `walk` found that rclone hasn't confirmed yet, and their sizes.
+    pending: std::collections::BTreeMap<String, u64>,
     /// File ("" = the folder itself) → last error. rclone repeats it on every retry.
     errors: std::collections::BTreeMap<String, String>,
     /// rclone's last words, for failures that name no file.
@@ -826,7 +909,7 @@ impl Upload {
     /// The name `walk` gave to the file rclone calls `obj`. On Windows rclone turns the full-width characters
     /// it uses for forbidden ones (common in downloaded videos: "o que é？.mp4") back into the plain ones.
     fn name(&self, obj: &str) -> String {
-        if !self.pending.contains(obj) {
+        if !self.pending.contains_key(obj) {
             let wide = |c: char| if r#"<>":?*|\"#.contains(c) { char::from_u32(c as u32 + 0xFEE0).unwrap_or(c) } else { c };
             let parts: Vec<String> = obj
                 .split('/')
@@ -840,15 +923,15 @@ impl Upload {
                 })
                 .collect();
             let n = parts.join("/");
-            if self.pending.contains(&n) {
+            if self.pending.contains_key(&n) {
                 return n;
             }
         }
         obj.into()
     }
 
-    /// The file is in the cloud. False when it was already confirmed or `walk` didn't count it.
-    fn confirm(&mut self, obj: &str) -> bool {
+    /// The file is in the cloud. Returns its size, or None when it was already confirmed or `walk` didn't count it.
+    fn confirm(&mut self, obj: &str) -> Option<u64> {
         let n = self.name(obj);
         self.errors.remove(&n);
         self.pending.remove(&n)
@@ -859,11 +942,11 @@ impl Upload {
     fn close(mut self, next: &Next, src: &Path, listed: &[(String, String)]) -> (Vec<(String, String)>, Option<String>) {
         if *next == Next::Done {
             // Errors that a retry solved; a file still pending keeps its own.
-            self.errors.retain(|f, _| self.pending.contains(f));
+            self.errors.retain(|f, _| self.pending.contains_key(f));
         } else if self.errors.is_empty() {
             self.errors.insert(String::new(), if self.last.is_empty() { "o envio falhou sem dizer o motivo".into() } else { self.last.clone() });
         }
-        for f in self.pending {
+        for f in self.pending.into_keys() {
             self.errors.entry(f).or_insert_with(|| UNCONFIRMED.into());
         }
         let failure = match next {
@@ -906,10 +989,13 @@ fn parse_rclone(line: &str, job: &Mutex<Job>, up: &mut Upload, before: u64, fold
         }
     } else if msg.starts_with("Copied") || msg.starts_with("Multi-thread Copied") {
         j.done_files += 1;
-        up.confirm(obj);
+        j.saved_bytes += up.confirm(obj).unwrap_or(0);
     } else if msg == "Unchanged skipping" {
         // Already there, sent by an earlier attempt (only shown with -vv).
-        j.done_files += up.confirm(obj) as u64;
+        if let Some(len) = up.confirm(obj) {
+            j.done_files += 1;
+            j.saved_bytes += len;
+        }
     } else if !matches!(level, "info" | "debug") {
         up.last = msg.into();
         if level == "error" && !obj.is_empty() {
@@ -949,9 +1035,10 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     if !connected(plan.provider) {
         return Err(format!("Conecte a conta {} primeiro.", plan.provider.label()));
     }
-    let base = format!("Backup JL2 - {} - {}", super::host_name(), stamp());
+    let base = backup_name(since_1970(), Mode::Cloud);
     let bucket = if plan.provider == Provider::S3 { format!("{}/", plan.bucket.trim().trim_matches('/')) } else { String::new() };
     let root = format!("{}:{bucket}JL2-Backup/{base}", plan.provider.remote());
+    lk(job).dest = format!("{} › JL2-Backup/{base}", plan.provider.label());
     let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let mut before = 0u64;
     let mut failure = None;
@@ -962,7 +1049,7 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         walk(src, &real_sources, stop, &mut |p, l| {
             size += l;
             let parts: Vec<_> = p.strip_prefix(src).unwrap_or(p).components().map(|c| c.as_os_str().to_string_lossy()).collect();
-            up.pending.insert(parts.join("/"));
+            up.pending.insert(parts.join("/"), l);
         }, &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
         let mut attempt = 0;
         loop {
@@ -1022,9 +1109,8 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         lk(job).done_bytes = before;
     }
     let local_report = app_dir().join(format!("{base} - relatório.txt"));
-    lk(job).dest = format!("{} › JL2-Backup/{base}", plan.provider.label());
     std::fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(&local_report, report(&lk(job))).map_err(|e| e.to_string())?;
+    std::fs::write(&local_report, report(&lk(job), &plan.sources)).map_err(|e| e.to_string())?;
     if let Ok(child) = rclone().arg("copyto").arg(&local_report).arg(format!("{root}/Relatório do backup.txt")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         track_upload(child, stop);
         wait_slot(&UPLOAD);
@@ -1037,16 +1123,21 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     cloud_end(sent, failure)
 }
 
-fn report(j: &Job) -> String {
+fn report(j: &Job, sources: &[(String, PathBuf)]) -> String {
+    let (files, bytes) = j.saved();
     let mut s = format!(
         "RELATÓRIO DO BACKUP - JL2 Solutions\nComputador: {}\nData: {}\nDestino: {}\n\nArquivos salvos: {}\nTamanho total: {}\nArquivos não copiados: {}\n",
         super::host_name(),
         super::now(),
         j.dest,
-        fmt_n(j.done_files),
-        gb(j.total_bytes),
+        fmt_n(files),
+        gb(bytes),
         j.skipped.len()
     );
+    s += "\nDE ONDE VEIO CADA PASTA (caminho original -> pasta no backup):\n";
+    for (name, src) in sources {
+        s += &format!("- {}  ->  {name}\n", src.display());
+    }
     if !j.skipped.is_empty() {
         s += "\nARQUIVOS NÃO COPIADOS (confira antes de formatar):\n";
         for (p, why) in &j.skipped {
@@ -1296,8 +1387,8 @@ impl Backup {
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(d.display().to_string()).family(tema::semi())).wrap());
             match free_space(d) {
-                Some(free) if free >= bytes + (200 << 20) => tema::badge(ui, &format!("{} livres · cabe", gb(free)), p.success),
-                Some(free) => tema::badge(ui, &format!("{} livres · não cabe ({} necessários)", gb(free), gb(bytes)), p.danger),
+                Some(free) if free >= bytes + MARGIN => tema::badge(ui, &format!("{} livres · cabe, com {} de folga", size(free), size(MARGIN)), p.success),
+                Some(free) => tema::badge(ui, &format!("{} livres · não cabe: precisa de {}", size(free), needed(bytes, self.zip)), p.danger),
                 None => {}
             }
             // Saving on the disk that is about to be formatted would lose the backup.
@@ -1447,11 +1538,13 @@ impl Backup {
                 }
             });
             ui.add_space(10.0);
+            let (files, bytes) = j.saved();
+            let nothing = j.dest.is_empty() || (j.error.is_some() && files == 0);
             egui::Grid::new("bk-sum").num_columns(2).spacing([20.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
-                    ("Arquivos salvos", fmt_n(j.done_files)),
-                    ("Tamanho", gb(j.total_bytes)),
-                    ("Destino", if j.dest.is_empty() { "-".into() } else { j.dest.clone() }),
+                    ("Arquivos salvos", fmt_n(files)),
+                    ("Tamanho", gb(bytes)),
+                    ("Destino", if nothing { "-".into() } else { j.dest.clone() }),
                     ("Não copiados", fmt_n(j.skipped.len() as u64)),
                 ] {
                     ui.label(RichText::new(k).color(p.muted));
@@ -1523,7 +1616,7 @@ fn backup_mirror_and_zip_skip_unreadable() {
 #[cfg(test)]
 fn cloud_result(found: &[&str], lines: &[&str], code: i32) -> (Vec<(String, String)>, u64, Result<(), String>) {
     let job = Mutex::new(Job::default());
-    let mut up = Upload { pending: found.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+    let mut up = Upload { pending: found.iter().map(|f| (f.to_string(), 10)).collect(), ..Default::default() };
     lines.iter().for_each(|l| parse_rclone(l, &job, &mut up, 0, 0));
     let (items, failure) = up.close(&after_exit(code, 3), Path::new("/d/Fotos"), &[]);
     let sent = job.into_inner().unwrap().done_files;
@@ -1564,7 +1657,9 @@ fn files_rclone_does_not_confirm_are_listed() {
     let (a_ok, a_err) = (log_line("info", "Copied (new)", "sub/a.txt"), log_line("error", "Failed to copy: in use", "b.txt"));
     let found = ["sub/a.txt", "b.txt", "sub/c.txt"];
     let c = ("/d/Fotos/sub/c.txt", "o envio não confirmou este arquivo");
-    assert_eq!(cloud_result(&found, &[&a_ok], 0), (listed(&[("/d/Fotos/b.txt", c.1), c]), 1, Ok(())));
+    // rclone also compares files it doesn't send: that line isn't a confirmation.
+    let compared = log_line("debug", "Sizes identical", "b.txt");
+    assert_eq!(cloud_result(&found, &[&a_ok, &compared], 0), (listed(&[("/d/Fotos/b.txt", c.1), c]), 1, Ok(())));
     // Partial, and errors that stop the backup: a file with its own error isn't repeated.
     for code in [1, 3, 4, 6, 2, 7, 5, -1] {
         assert_eq!(cloud_result(&found, &[&a_ok, &a_err], code).0, listed(&[("/d/Fotos/b.txt", "Failed to copy: in use"), c]), "code {code}");
@@ -1603,7 +1698,7 @@ fn cloud_failure_without_a_file_lists_the_folder() {
     assert_eq!(cloud_result(&[], &[root, root], 3).0, folder("error reading source root directory: directory not found"));
     assert_eq!(cloud_result(&[], &[], 1).0.len(), 1);
     // What `walk` already listed isn't repeated.
-    let up = Upload { pending: ["a.txt".to_string()].into(), ..Default::default() };
+    let up = Upload { pending: [("a.txt".to_string(), 1)].into(), ..Default::default() };
     let path = Path::new("/d/Fotos").join("a.txt").display().to_string();
     assert_eq!(up.close(&Next::Done, Path::new("/d/Fotos"), &[(path, "x".into())]).0, vec![]);
 }
@@ -1729,6 +1824,193 @@ fn backup_canceled_while_listing_is_not_a_backup() {
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "zip={zip}");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Text of the file `name` ("Fotos/1.txt") inside a finished backup, folder or .zip.
+#[cfg(test)]
+fn saved_text(dest: &str, name: &str) -> String {
+    if !dest.ends_with(".zip") {
+        return std::fs::read_to_string(Path::new(dest).join(name)).unwrap();
+    }
+    let mut got = String::new();
+    zip::ZipArchive::new(std::fs::File::open(dest).unwrap()).unwrap().by_name(name).unwrap().read_to_string(&mut got).unwrap();
+    got
+}
+
+/// Regression: two backups in the same minute had the same name, and the second one replaced the first.
+#[test]
+fn a_backup_never_replaces_another() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-twice-{}", std::process::id()));
+    let sources = ["d/Fotos", "e/Fotos", "f/Fotos"].map(|d| root.join(d));
+    for s in &sources {
+        std::fs::create_dir_all(s).unwrap();
+        std::fs::write(s.join("1.txt"), s.display().to_string()).unwrap();
+    }
+    for zip in [false, true] {
+        let dst = root.join(format!("dst-{zip}"));
+        let jobs = sources.clone().map(|s| run_backup(vec![Folder::new("Fotos".into(), s, true)], &dst, zip));
+        for (j, s) in jobs.iter().zip(&sources) {
+            assert_eq!((&j.error, j.done_files), (&None, 1), "zip={zip}");
+            assert_eq!(saved_text(&j.dest, "Fotos/1.txt"), s.display().to_string(), "zip={zip}");
+            let report = std::fs::read_to_string(j.report.as_ref().unwrap()).unwrap();
+            assert!(report.contains(&format!("Destino: {}\n", j.dest)), "zip={zip}: {report}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two programs at the same time: the name is taken by creating it, not by looking first.
+#[test]
+fn simultaneous_backups_never_share_a_name() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-race-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("B - relatório.txt"), "of a .zip that was moved away").unwrap();
+    let names = |create: &(dyn Fn(&str) -> std::io::Result<()> + Sync)| {
+        let mut n: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| claim("B", create).unwrap().0)).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        n.sort();
+        n
+    };
+    let from = |first: usize| (first..first + 8).map(|i| if i == 1 { "B".into() } else { format!("B ({i})") }).collect::<Vec<String>>();
+    assert_eq!(names(&|n| std::fs::create_dir(root.join(n))), from(1));
+    // Each one finishes at once: the freed temporary name must not be taken again.
+    let zips = names(&|n| {
+        claim_zip(&root, n)?;
+        std::fs::rename(root.join(format!("{n}.zip.parcial")), root.join(format!("{n}.zip")))
+    });
+    assert_eq!(zips, from(2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// In the cloud nothing checks the name, so it has to differ by itself.
+#[test]
+fn cloud_names_differ_within_the_same_second() {
+    let name = |ms| backup_name(Duration::from_millis(ms), Mode::Cloud);
+    assert!(name(1_798_110_185_007).ends_with("h03m05-007"), "{}", name(1_798_110_185_007));
+    assert_ne!(name(1_798_110_185_007), name(1_798_110_185_008));
+}
+
+#[test]
+fn cloud_size_counts_only_confirmed_files() {
+    let job = Mutex::new(Job { dest: "OneDrive".into(), total_bytes: 111, ..Default::default() });
+    let mut up = Upload { pending: [("a.txt".to_string(), 1), ("b.txt".to_string(), 10), ("c.txt".to_string(), 100)].into(), ..Default::default() };
+    for l in [log_line("info", "Copied (new)", "a.txt"), log_line("debug", "Unchanged skipping", "b.txt"), log_line("debug", "Unchanged skipping", "a.txt")] {
+        parse_rclone(&l, &job, &mut up, 0, 111);
+    }
+    assert_eq!(lk(&job).saved(), (2, 11));
+}
+
+/// Whoever restores has to know where "Fotos (2)" came from.
+#[test]
+fn report_tells_where_each_folder_came_from() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-origin-{}", std::process::id()));
+    let (a, b) = (root.join("d/Fotos"), root.join("e/Fotos"));
+    for d in [&a, &b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for zip in [false, true] {
+        let folders = [&a, &b].map(|p| Folder::new("Fotos".into(), p.clone(), true)).into();
+        let j = run_backup(folders, &root.join(format!("dst-{zip}")), zip);
+        assert_eq!(j.error, None, "zip={zip}");
+        let report = std::fs::read_to_string(j.report.unwrap()).unwrap();
+        for (path, name) in [(&a, "Fotos"), (&b, "Fotos (2)")] {
+            assert!(report.contains(&format!("- {}  ->  {name}\n", path.display())), "zip={zip}: {report}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression: a canceled .zip said "Arquivos salvos: N" with nothing left. And what Cancel deletes is only its own.
+#[test]
+fn canceled_backup_shows_what_was_left_and_keeps_the_earlier_one() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-left-{}", std::process::id()));
+    let (small, big) = (root.join("small"), root.join("big"));
+    std::fs::create_dir_all(&small).unwrap();
+    std::fs::create_dir_all(&big).unwrap();
+    std::fs::write(small.join("1.txt"), "first").unwrap();
+    std::fs::File::create(big.join("big.bin")).unwrap().set_len(1 << 30).unwrap();
+    let folders = || vec![Folder::new("Docs".into(), small.clone(), true), Folder::new("Big".into(), big.clone(), true)];
+    let files = |dir: &Path| {
+        let mut left = vec![];
+        walk(dir, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_, _| {});
+        left.sort();
+        left
+    };
+    for zip in [false, true] {
+        let dst = root.join(format!("dst-{zip}"));
+        let first = run_backup(folders().drain(..1).collect(), &dst, zip);
+        let before = files(&dst);
+        let mut b = Backup::default();
+        (b.folders, b.dest, b.zip) = (Some(folders()), Some(dst.clone()), zip);
+        b.start(&egui::Context::default());
+        let job = b.job.as_ref().unwrap().0.clone();
+        let t0 = Instant::now();
+        let wait = |ready: &dyn Fn(&Job) -> bool| {
+            while !ready(&lk(&job)) {
+                assert!(t0.elapsed() < Duration::from_secs(30), "zip={zip}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(&|j| j.done_files > 0);
+        b.cancel();
+        wait(&|j| j.finished);
+        let after = files(&dst);
+        assert_eq!(saved_text(&first.dest, "Docs/1.txt"), "first", "zip={zip}");
+        let new: Vec<_> = after.iter().filter(|p| !before.contains(p)).collect();
+        assert_eq!(after.len() - new.len(), before.len(), "zip={zip}: the earlier backup lost something");
+        assert_eq!(new.len(), if zip { 0 } else { 1 }, "zip={zip}: {new:?}");
+        let texts = super::usb::screen_texts(|ui| b.ui(ui));
+        assert!(texts.contains("Backup cancelado."), "{texts}");
+        assert!(texts.contains(&format!("Arquivos salvos\n{}\nTamanho\n0.0 GB\n", new.len())), "zip={zip}: {texts}");
+        assert_eq!(texts.contains("Destino\n-\n"), zip, "{texts}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The size is what was copied, not what was selected (here 1 GB, as if most of it had been skipped).
+#[test]
+fn report_size_is_what_was_copied() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-size-{}", std::process::id()));
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a.txt"), "a").unwrap();
+    for zip in [false, true] {
+        let plan = Plan { sources: vec![("Docs".into(), src.clone())], total_bytes: 1 << 30, total_files: 2, mode: Mode::Local, dest: Some(dst.clone()), zip, provider: Provider::OneDrive, bucket: String::new() };
+        let job = Arc::new(Mutex::new(Job { total_bytes: 1 << 30, ..Default::default() }));
+        run_local(&plan, &job, &AtomicBool::new(false), &egui::Context::default()).unwrap();
+        let report = std::fs::read_to_string(lk(&job).report.as_ref().unwrap()).unwrap();
+        assert!(report.contains("Tamanho total: 0.0 GB\n"), "zip={zip}: {report}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// "Tem 0.1 GB e há 0.3 GB livres" looked like a wrong sum: the 200 MB margin wasn't mentioned.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn no_space_messages_explain_the_sum() {
+    let dst = std::env::temp_dir();
+    let src = dst.join(format!("jl2-bk-space-{}", std::process::id()));
+    std::fs::create_dir_all(&src).unwrap();
+    for zip in [false, true] {
+        let plan = Plan { sources: vec![("Docs".into(), src.clone())], total_bytes: 1 << 50, total_files: 1, mode: Mode::Local, dest: Some(dst.clone()), zip, provider: Provider::OneDrive, bucket: String::new() };
+        let e = run_local(&plan, &Default::default(), &AtomicBool::new(false), &egui::Context::default()).unwrap_err();
+        let mut b = Backup::default();
+        (b.folders, b.dest, b.zip) = (Some(vec![Folder::new("Docs".into(), src.clone(), true)]), Some(dst.clone()), zip);
+        while !b.totals().2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lk(&b.folders.as_ref().unwrap()[0].scan).bytes = 1 << 50;
+        let texts = super::usb::screen_texts(|ui| b.ui(ui));
+        let badge = texts.lines().find(|l| l.contains("não cabe")).unwrap();
+        for t in [e.as_str(), badge] {
+            assert!(t.contains("200 MB de folga"), "{t}");
+            assert_eq!(t.contains("sem compactar"), zip, "{t}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// A link to a folder: a symlink here, a junction on Windows (needs no administrator rights).

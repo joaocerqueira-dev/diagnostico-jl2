@@ -59,7 +59,8 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Nuvem:** OneDrive, Google Drive ou S3 (AWS, Backblaze, Wasabi, R2) através do **rclone** oficial, baixado e conferido pelo SHA-256. O login é feito no navegador; nenhuma senha fica no programa. Tenta de novo sozinho se a internet cair.
 - **Google Drive com app próprio:** se o Google responder `403 rate_limit_exceeded`, use um Client ID/secret seu em **Avançado · credenciais OAuth próprias**, nas variáveis `GOOGLE_DRIVE_CLIENT_ID` / `GOOGLE_DRIVE_CLIENT_SECRET` ou num `.env` ao lado do programa (veja `.env.example`). O `.env` não vai para o GitHub.
 - Progresso com arquivo atual, %, velocidade, tempo decorrido e tempo restante, e botão **Cancelar**.
-- Arquivos em uso ou sem permissão são pulados e listados no **relatório final**, que também é salvo junto com o backup.
+- Arquivos em uso ou sem permissão são pulados e listados no **relatório final**, que também é salvo junto com o backup e diz de onde veio cada pasta.
+- Cada backup tem nome próprio, com data e hora: um backup novo **nunca grava em cima** de outro.
 
 ### Visual
 - Design system JL2 Solutions: tema escuro e claro, fonte Space Grotesk e ícones coolicons.
