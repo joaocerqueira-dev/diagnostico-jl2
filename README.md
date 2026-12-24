@@ -47,7 +47,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 ### Pendrive bootável
 - **Windows 10/11:** abre a página oficial da Microsoft para baixar a ISO e depois grava a ISO escolhida.
 - **Ubuntu, Linux Mint e Debian:** baixa a versão mais recente do site oficial, com barra de progresso, botão de cancelar e conferência do SHA-256.
-- Lista apenas pendrives USB; o disco do Windows nunca aparece.
+- Lista apenas pendrives; o disco do Windows nunca aparece. HDs e SSDs externos ficam ocultos (o programa diz quantos) e só aparecem, com um selo de aviso, ao marcar **Mostrar também HDs e SSDs externos**. Use essa opção se o seu pendrive não estiver na lista: alguns se identificam como disco fixo.
 - Antes de apagar, pede uma **confirmação explícita**.
 - Etapas visíveis: Baixar ISO → Formatar pendrive → Gravar arquivos → Concluído.
 - Grava em **UEFI + Legacy (MBR)** ou **só UEFI (GPT)**.

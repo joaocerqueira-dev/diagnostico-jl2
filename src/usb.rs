@@ -41,6 +41,9 @@ struct Usb {
     size: i64,
     letters: String,
     labels: String,
+    /// Windows says it is a pendrive. Anything else, or no answer, is treated as an external HD/SSD.
+    #[serde(default)]
+    removable: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +64,7 @@ pub struct UsbTab {
     usbs: Option<Vec<Usb>>,
     listing: Option<Arc<Mutex<Option<Vec<Usb>>>>>,
     usb: Option<Usb>,
+    show_external: bool,
     gpt: bool,
     /// Shared state, stop flag, start time, download only, and the system chosen when it started.
     job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant, bool, Source)>,
@@ -70,7 +74,7 @@ pub struct UsbTab {
 
 impl Default for UsbTab {
     fn default() -> Self {
-        Self { source: Source::Windows11, iso: None, usbs: None, listing: None, usb: None, gpt: false, job: None, confirm: false, agree: false }
+        Self { source: Source::Windows11, iso: None, usbs: None, listing: None, usb: None, show_external: false, gpt: false, job: None, confirm: false, agree: false }
     }
 }
 
@@ -320,10 +324,14 @@ fn spots_windows_iso() {
     let _ = std::fs::remove_file(&p);
 }
 
+#[cfg(any(windows, test))]
+fn parse_usbs(text: &str) -> Vec<Usb> {
+    text.find('[').and_then(|i| serde_json::from_str(text[i..].trim()).ok()).unwrap_or_default()
+}
+
 #[cfg(windows)]
 fn list_usbs() -> Vec<Usb> {
-    let text = super::run_ps(include_str!("usb_listar.ps1")).unwrap_or_default();
-    text.find('[').and_then(|i| serde_json::from_str(text[i..].trim()).ok()).unwrap_or_default()
+    parse_usbs(&super::run_ps(include_str!("usb_listar.ps1")).unwrap_or_default())
 }
 
 #[cfg(not(windows))]
@@ -384,19 +392,25 @@ fn follow(child: &mut std::process::Child, stop: &AtomicBool, mut line: impl FnM
     }
 }
 
+/// `usb_gravar.ps1` with its parameters.
+#[cfg(any(windows, test))]
+fn write_script(iso: &std::path::Path, usb: &Usb, gpt: bool) -> String {
+    format!(
+        "$Disk = {}; $Size = {}; $Removable = ${}; $Iso = '{}'; $Style = '{}'\n{}",
+        usb.n,
+        usb.size,
+        usb.removable,
+        iso.display().to_string().replace('\'', "''"),
+        if gpt { "GPT" } else { "MBR" },
+        include_str!("usb_gravar.ps1")
+    )
+}
+
 /// Erases the drive and writes the ISO: Windows ISOs are copied to a FAT32 partition, others raw-written.
 #[cfg(windows)]
 fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
     let q = |s: &str| s.replace('\'', "''");
-    let script = format!(
-        "$Disk = {}; $Size = {}; $Iso = '{}'; $Style = '{}'\n{}",
-        usb.n,
-        usb.size,
-        q(&iso.display().to_string()),
-        if gpt { "GPT" } else { "MBR" },
-        include_str!("usb_gravar.ps1")
-    );
-    let mut child = super::ps_command(&script)
+    let mut child = super::ps_command(&write_script(iso, usb, gpt))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -664,6 +678,10 @@ impl UsbTab {
             self.usbs = Some(found);
             self.listing = None;
         }
+        // What isn't on the list can't stay chosen.
+        if !self.show_external && self.usb.as_ref().is_some_and(|u| !u.removable) {
+            self.usb = None;
+        }
         if self.usbs.is_none() && self.listing.is_none() && cfg!(windows) {
             self.refresh();
         }
@@ -798,7 +816,10 @@ impl UsbTab {
                 });
             });
             ui.add_space(6.0);
-            let list = self.usbs.clone().unwrap_or_default();
+            let mut list = self.usbs.clone().unwrap_or_default();
+            let found = list.len();
+            list.retain(|u| u.removable || self.show_external);
+            let hidden = found - list.len();
             if list.is_empty() {
                 ui.add(egui::Label::new(RichText::new(if self.usbs.is_none() && cfg!(windows) { "Procurando..." } else { "Nenhum pendrive encontrado. Conecte um (8 GB ou mais) e clique em Atualizar." }).color(p.muted)).wrap());
             }
@@ -813,12 +834,15 @@ impl UsbTab {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            tema::icon(ui, "usb", p.accent_text, 34.0);
+                            tema::icon(ui, if u.removable { "usb" } else { "hard-drive" }, p.accent_text, 34.0);
                             ui.vertical(|ui| {
                                 let letter = if u.letters.is_empty() { "sem letra".into() } else { u.letters.clone() };
                                 let label = if u.labels.is_empty() { String::new() } else { format!(" · {}", u.labels) };
                                 ui.label(RichText::new(format!("{letter}{label}")).family(tema::semi()));
                                 ui.label(RichText::new(format!("{} · {}", u.name, gb(u.size as u64))).size(13.0).color(p.muted));
+                                if !u.removable {
+                                    tema::badge(ui, "HD/SSD externo", p.warning);
+                                }
                             });
                         });
                     })
@@ -829,6 +853,15 @@ impl UsbTab {
                 }
                 ui.add_space(6.0);
             }
+            if hidden > 0 {
+                let msg = if hidden == 1 {
+                    "1 disco USB está oculto porque parece ser um HD ou SSD externo. Se for o seu pendrive, marque a opção abaixo.".to_string()
+                } else {
+                    format!("{hidden} discos USB estão ocultos porque parecem ser HDs ou SSDs externos. Se um deles for o seu pendrive, marque a opção abaixo.")
+                };
+                ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(p.muted)).wrap());
+            }
+            ui.checkbox(&mut self.show_external, "Mostrar também HDs e SSDs externos");
             ui.add_space(8.0);
             ui.label(RichText::new("Tipo de inicialização (para ISOs do Windows)").size(13.0).color(p.muted));
             ui.horizontal(|ui| {
@@ -899,21 +932,25 @@ impl UsbTab {
             self.confirm = false;
             return;
         };
+        let kind = if u.removable { "pendrive" } else { "HD/SSD externo" };
         let mut go = false;
         let mut close = false;
         egui::Modal::new(egui::Id::unique("usb-confirm")).frame(tema::card(false).inner_margin(24)).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.horizontal(|ui| {
                 tema::icon(ui, "triangle-warning", p.danger, 40.0);
-                ui.label(RichText::new("Apagar o pendrive?").size(20.0).family(tema::bold()));
+                ui.label(RichText::new(format!("Apagar o {kind}?")).size(20.0).family(tema::bold()));
             });
             ui.add_space(10.0);
+            if !u.removable {
+                super::notice(ui, "Este disco parece ser um HD ou SSD externo, não um pendrive. Ele pode ser o disco do backup: confira antes de apagar.");
+            }
             let letter = if u.letters.is_empty() { String::new() } else { format!(" ({})", u.letters) };
             ui.add(egui::Label::new(RichText::new(format!("Todos os arquivos de \"{}\"{letter}, {}, serão apagados para sempre e não poderão ser recuperados.", u.name, gb(u.size as u64)))).wrap());
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(format!("Será gravado: {image}")).family(tema::semi())).wrap());
             ui.add_space(12.0);
-            ui.checkbox(&mut self.agree, "Entendo que todos os dados deste pendrive serão apagados");
+            ui.checkbox(&mut self.agree, format!("Entendo que todos os dados deste {kind} serão apagados"));
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 go = ui.add_enabled(self.agree, tema::danger("usb", "Apagar e criar")).clicked();
@@ -995,9 +1032,78 @@ pub(super) fn screen_texts(mut screen: impl FnMut(&mut egui::Ui)) -> String {
 /// The texts of the real screen with the confirmation open.
 #[cfg(test)]
 fn confirm_texts(t: &mut UsbTab) -> String {
-    let usb = Usb { n: 1, name: "Kingston".into(), size: 8 << 30, letters: "E:".into(), labels: String::new() };
-    (t.usbs, t.usb, t.confirm) = (Some(vec![usb.clone()]), Some(usb), true);
+    (t.usbs, t.usb, t.confirm) = (Some(vec![pendrive()]), Some(pendrive()), true);
     screen_texts(|ui| t.ui(ui))
+}
+
+#[cfg(test)]
+fn pendrive() -> Usb {
+    Usb { n: 1, name: "Kingston".into(), size: 8 << 30, letters: "E:".into(), labels: String::new(), removable: true }
+}
+
+#[cfg(test)]
+fn external_hd() -> Usb {
+    Usb { n: 2, name: "Seagate Expansion".into(), size: 1 << 40, letters: "F:".into(), labels: "BACKUP".into(), removable: false }
+}
+
+#[test]
+fn a_drive_is_a_pendrive_only_if_the_list_says_so() {
+    let drives = parse_usbs(concat!(
+        r#"[{"n":1,"name":"Kingston","size":8589934592,"letters":"E:","labels":"","removable":true},"#,
+        r#"{"n":2,"name":"Seagate","size":1099511627776,"letters":"F:","labels":"BACKUP","removable":false},"#,
+        r#"{"n":3,"name":"Antigo","size":8589934592,"letters":"G:","labels":""}]"#
+    ));
+    assert_eq!(drives.iter().map(|u| (u.n, u.removable)).collect::<Vec<_>>(), [(1, true), (2, false), (3, false)]);
+}
+
+/// Regression: external HDs were offered as pendrives, even the one that had just received the backup.
+#[test]
+fn external_disks_are_hidden_until_asked_for() {
+    let mut t = UsbTab { usbs: Some(vec![pendrive(), external_hd()]), ..Default::default() };
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("Kingston") && !texts.contains("Seagate"), "{texts}");
+    assert!(texts.contains("1 disco USB está oculto"), "{texts}");
+    t.usbs = Some(vec![external_hd(), Usb { n: 3, ..external_hd() }]);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("Nenhum pendrive encontrado") && texts.contains("2 discos USB estão ocultos"), "{texts}");
+    t.usbs = Some(vec![pendrive()]);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(!texts.contains("oculto") && !texts.lines().any(|l| l == "HD/SSD externo"), "{texts}");
+    (t.usbs, t.show_external) = (Some(vec![pendrive(), external_hd()]), true);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("Kingston") && texts.contains("Seagate") && !texts.contains("oculto"), "{texts}");
+    assert_eq!(texts.lines().filter(|l| *l == "HD/SSD externo").count(), 1, "{texts}");
+}
+
+#[test]
+fn hiding_external_disks_unselects_only_them() {
+    let mut t = UsbTab { usbs: Some(vec![pendrive(), external_hd()]), usb: Some(external_hd()), show_external: true, ..Default::default() };
+    screen_texts(|ui| t.ui(ui));
+    assert!(t.usb == Some(external_hd()));
+    t.show_external = false;
+    screen_texts(|ui| t.ui(ui));
+    assert!(t.usb.is_none());
+    t.usb = Some(pendrive());
+    screen_texts(|ui| t.ui(ui));
+    assert!(t.usb == Some(pendrive()));
+}
+
+#[test]
+fn confirmation_warns_about_an_external_disk() {
+    let mut t = tab_after_job(Source::Linux(0), "ubuntu.iso", None);
+    let texts = confirm_texts(&mut t);
+    assert!(texts.contains("Apagar o pendrive?") && !texts.contains("disco do backup"), "{texts}");
+    (t.usbs, t.usb, t.show_external) = (Some(vec![external_hd()]), Some(external_hd()), true);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("Apagar o HD/SSD externo?") && texts.contains("disco do backup"), "{texts}");
+}
+
+/// The script checks the media again before erasing, so it must be told what the person was shown.
+#[test]
+fn write_script_knows_what_was_shown() {
+    let iso = std::path::Path::new("/x/d'água.iso");
+    assert!(write_script(iso, &pendrive(), false).starts_with("$Disk = 1; $Size = 8589934592; $Removable = $true; $Iso = '/x/d''água.iso'; $Style = 'MBR'\n"));
+    assert!(write_script(iso, &external_hd(), true).contains("; $Removable = $false; "));
 }
 
 #[test]

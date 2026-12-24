@@ -1,15 +1,26 @@
-# Parameters are prepended by the program: $Disk, $Size, $Iso, $Style ('MBR' or 'GPT').
+# Parameters are prepended by the program: $Disk, $Size, $Removable ($false only if the person was shown an
+# external HD/SSD), $Iso, $Style ('MBR' or 'GPT').
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function Say($s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
+# Same disk, still USB, never the Windows disk, and still a pendrive if it was shown as one.
+function Get-CheckedDisk {
+    $d = Get-Disk -Number $Disk
+    if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem -or [int64]$d.Size -ne $Size -or
+        ($Removable -ne $false -and (Get-WmiObject Win32_DiskDrive -Filter "Index=$Disk").MediaType -ne 'Removable Media')) {
+        throw 'O pendrive selecionado mudou ou não é removível. Atualize a lista e tente de novo.'
+    }
+    $d
+}
 try {
     if (-not (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
         # Windows 7: no Storage cmdlets and no ISO mounting, so only hybrid (Linux) ISOs are written,
         # byte by byte by the program, after diskpart erases the drive.
         $d = Get-WmiObject Win32_DiskDrive -Filter "Index=$Disk"
         $sys = @(foreach ($p in $d.GetRelated('Win32_DiskPartition')) { $p.GetRelated('Win32_LogicalDisk') }) | Where-Object { $_.DeviceID -eq $env:SystemDrive }
-        if (-not $d -or $d.InterfaceType -ne 'USB' -or $sys -or [int64]$d.Size -ne $Size) {
+        if (-not $d -or $d.InterfaceType -ne 'USB' -or $sys -or [int64]$d.Size -ne $Size -or
+            ($Removable -ne $false -and $d.MediaType -ne 'Removable Media')) {
             throw 'O pendrive selecionado mudou ou não é removível. Atualize a lista e tente de novo.'
         }
         Say 'STEP|1'
@@ -22,11 +33,7 @@ try {
         Say 'MODE|DD'
         exit 0
     }
-    # Re-check right before erasing: same disk, still USB, never the Windows disk.
-    $d = Get-Disk -Number $Disk
-    if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem -or [int64]$d.Size -ne $Size) {
-        throw 'O pendrive selecionado mudou ou não é removível. Atualize a lista e tente de novo.'
-    }
+    $d = Get-CheckedDisk
     Say 'Abrindo a imagem ISO...'
     if (-not (Test-Path -LiteralPath $Iso)) { throw "Arquivo ISO não encontrado: $Iso" }
     $img = Mount-DiskImage -ImagePath $Iso -StorageType ISO -PassThru
@@ -41,6 +48,8 @@ try {
     if ((Test-Path $esd) -and (Get-Item $esd).Length -ge 4GB) {
         throw 'Esta ISO usa install.esd maior que 4 GB, que não cabe em FAT32. Use a ISO do site da Microsoft (com install.wim).'
     }
+    # Again right before erasing: opening the ISO takes a while and the drive may have been swapped.
+    $d = Get-CheckedDisk
     Say 'STEP|1'
     Say 'Apagando o pendrive...'
     if ($d.PartitionStyle -ne 'RAW') { Clear-Disk -Number $Disk -RemoveData -RemoveOEM -Confirm:$false }
