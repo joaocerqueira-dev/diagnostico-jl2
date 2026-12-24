@@ -131,10 +131,11 @@ fn picks_newest_iso() {
 }
 
 pub(super) fn agent() -> ureq::Agent {
-    use ureq::tls::{TlsConfig, TlsProvider};
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     use std::time::Duration;
     ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        // OS roots, like the browser: with the built-in list Windows rejects chains that end in a root missing from it.
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .timeout_resolve(Some(Duration::from_secs(20)))
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -142,6 +143,14 @@ pub(super) fn agent() -> ureq::Agent {
         .user_agent("FichaTecnicaJL2/1.0")
         .build()
         .new_agent()
+}
+
+#[test]
+fn agent_trusts_the_system_roots() {
+    let a = agent();
+    let tls = a.config().tls_config();
+    assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::PlatformVerifier));
+    assert!(!tls.disable_verification());
 }
 
 pub(super) fn get_text(a: &ureq::Agent, url: &str) -> Result<String, String> {
