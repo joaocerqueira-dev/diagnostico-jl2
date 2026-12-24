@@ -774,9 +774,94 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     Ok(())
 }
 
+const UNCONFIRMED: &str = "o envio não confirmou este arquivo";
+
+/// One source folder being sent, through all its attempts. Names are relative to it, with "/".
+#[derive(Default)]
+struct Upload {
+    /// Files `walk` found that rclone hasn't confirmed yet.
+    pending: std::collections::BTreeSet<String>,
+    /// File ("" = the folder itself) → last error. rclone repeats it on every retry.
+    errors: std::collections::BTreeMap<String, String>,
+    /// rclone's last words, for failures that name no file.
+    last: String,
+}
+
+impl Upload {
+    /// The name `walk` gave to the file rclone calls `obj`. On Windows rclone turns the full-width characters
+    /// it uses for forbidden ones (common in downloaded videos: "o que é？.mp4") back into the plain ones.
+    fn name(&self, obj: &str) -> String {
+        if !self.pending.contains(obj) {
+            let wide = |c: char| if r#"<>":?*|\"#.contains(c) { char::from_u32(c as u32 + 0xFEE0).unwrap_or(c) } else { c };
+            let parts: Vec<String> = obj
+                .split('/')
+                .map(|p| {
+                    let p: String = p.chars().map(wide).collect();
+                    match (p.strip_suffix('.'), p.strip_suffix(' ')) {
+                        (Some(b), _) => format!("{b}．"),
+                        (_, Some(b)) => format!("{b}␠"),
+                        _ => p,
+                    }
+                })
+                .collect();
+            let n = parts.join("/");
+            if self.pending.contains(&n) {
+                return n;
+            }
+        }
+        obj.into()
+    }
+
+    /// The file is in the cloud. False when it was already confirmed or `walk` didn't count it.
+    fn confirm(&mut self, obj: &str) -> bool {
+        let n = self.name(obj);
+        self.errors.remove(&n);
+        self.pending.remove(&n)
+    }
+
+    /// Ends the folder: what to add to "não copiados" (`listed` is what's there already) and, if something
+    /// wasn't sent, why. rclone's word isn't enough: exit code 0 can leave files behind without an error.
+    fn close(mut self, next: &Next, src: &Path, listed: &[(String, String)]) -> (Vec<(String, String)>, Option<String>) {
+        if *next == Next::Done {
+            // Errors that a retry solved; a file still pending keeps its own.
+            self.errors.retain(|f, _| self.pending.contains(f));
+        } else if self.errors.is_empty() {
+            self.errors.insert(String::new(), if self.last.is_empty() { "o envio falhou sem dizer o motivo".into() } else { self.last.clone() });
+        }
+        for f in self.pending {
+            self.errors.entry(f).or_insert_with(|| UNCONFIRMED.into());
+        }
+        let failure = match next {
+            Next::Done => (!self.errors.is_empty()).then(|| UNCONFIRMED.replace("este arquivo", "os arquivos")),
+            _ => Some(self.last),
+        };
+        // `walk` may have listed it already (a folder without access, for one).
+        let listed: std::collections::HashSet<&str> = listed.iter().map(|(p, _)| p.as_str()).collect();
+        let path = |f: &str| f.split('/').filter(|s| !s.is_empty()).fold(src.to_path_buf(), |p, s| p.join(s)).display().to_string();
+        let items = self.errors.into_iter().map(|(f, why)| (path(&f), why)).filter(|(p, _)| !listed.contains(p.as_str())).collect();
+        (items, failure)
+    }
+}
+
+/// Every folder is tried, but an expired account fails them all: that isn't a finished backup.
+fn cloud_end(done_files: u64, failure: Option<String>) -> Result<(), String> {
+    match failure {
+        Some(why) if done_files == 0 => Err(format!("Nenhum arquivo foi enviado. {why}")),
+        _ => Ok(()),
+    }
+}
+
 /// One rclone JSON log line → progress, current file, or a failed file.
-fn parse_rclone(line: &str, job: &Mutex<Job>, before: u64, folder_total: u64) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+fn parse_rclone(line: &str, job: &Mutex<Job>, up: &mut Upload, before: u64, folder_total: u64) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        // Older versions print the error that ends them as plain text.
+        if !line.trim().is_empty() {
+            up.last = line.trim().into();
+        }
+        return;
+    };
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let (level, msg, obj) = (text("level"), text("msg"), text("object"));
     let mut j = lk(job);
     if let Some(st) = v.get("stats") {
         let b = st.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -784,14 +869,43 @@ fn parse_rclone(line: &str, job: &Mutex<Job>, before: u64, folder_total: u64) {
         if let Some(name) = st.get("transferring").and_then(|t| t.get(0)).and_then(|t| t.get("name")).and_then(|n| n.as_str()) {
             j.current = name.to_string();
         }
-    } else if v.get("level").and_then(|l| l.as_str()) == Some("error") {
-        let obj = v.get("object").and_then(|o| o.as_str()).unwrap_or("");
-        let msg = v.get("msg").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        if !obj.is_empty() {
-            j.skipped.push((obj.to_string(), msg));
-        }
-    } else if v.get("msg").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with("Copied")) {
+    } else if msg.starts_with("Copied") || msg.starts_with("Multi-thread Copied") {
         j.done_files += 1;
+        up.confirm(obj);
+    } else if msg == "Unchanged skipping" {
+        // Already there, sent by an earlier attempt (only shown with -vv).
+        j.done_files += up.confirm(obj) as u64;
+    } else if !matches!(level, "info" | "debug") {
+        up.last = msg.into();
+        if level == "error" && !obj.is_empty() {
+            // An error of the whole folder comes with a description ("Local file system at ...") in place of a file.
+            let file = if text("objectType").ends_with(".Fs") { String::new() } else { up.name(obj) };
+            up.errors.insert(file, msg.into());
+        }
+    }
+}
+
+/// What to do with a folder after rclone ends.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Done,
+    /// Something wasn't sent: list it and go on to the next folder.
+    Partial,
+    Retry,
+    Fail,
+}
+
+/// rclone's documented exit codes; -1 is a process that died without one.
+fn after_exit(code: i32, attempt: u32) -> Next {
+    match code {
+        // 9: nothing needed to be sent.
+        0 | 9 => Next::Done,
+        // 1: uncategorised (the usual one for a file in use), 3/4: folder/file not found, 6: less serious errors.
+        1 | 3 | 4 | 6 => Next::Partial,
+        // 5: temporary error after rclone's own retries (connection lost).
+        5 | -1 if attempt < 3 => Next::Retry,
+        // 2: wrong usage (nothing was sent), 7: fatal, 8/10: limits reached.
+        _ => Next::Fail,
     }
 }
 
@@ -805,23 +919,26 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     let root = format!("{}:{bucket}JL2-Backup/{base}", plan.provider.remote());
     let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let mut before = 0u64;
+    let mut failure = None;
     for (name, src) in &plan.sources {
         // Folder size from the same walk, so the bar is right even before rclone's first stats line.
-        let (mut size, mut _n) = (0u64, 0u64);
-        walk(src, &real_sources, stop, &mut |_, l| {
+        let (mut size, mut up) = (0u64, Upload::default());
+        walk(src, &real_sources, stop, &mut |p, l| {
             size += l;
-            _n += 1;
+            let parts: Vec<_> = p.strip_prefix(src).unwrap_or(p).components().map(|c| c.as_os_str().to_string_lossy()).collect();
+            up.pending.insert(parts.join("/"));
         }, &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
         let mut attempt = 0;
         loop {
             attempt += 1;
+            up.last.clear();
             lk(job).phase = format!("Enviando {name}{}", if attempt > 1 { format!(" (tentativa {attempt})") } else { String::new() });
             let mut child = rclone()
                 .arg("copy")
                 .arg(src)
                 .arg(format!("{root}/{name}"))
                 .args(["--retries", "5", "--retries-sleep", "10s", "--low-level-retries", "20", "--skip-links"])
-                .args(["--stats", "1s", "--stats-log-level", "NOTICE", "--use-json-log", "-v"])
+                .args(["--stats", "1s", "--stats-log-level", "NOTICE", "--use-json-log", "-vv"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -831,14 +948,10 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             // Held globally so closing the app ends the upload too.
             *lk(&UPLOAD) = Some(child);
             let mut bytes = Vec::new();
-            let mut last_err = String::new();
             while r.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
                 let line = String::from_utf8_lossy(&bytes).to_string();
                 bytes.clear();
-                if line.contains("\"level\":\"error\"") {
-                    last_err = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v.get("msg")?.as_str().map(String::from)).unwrap_or_default();
-                }
-                parse_rclone(&line, job, before, size);
+                parse_rclone(&line, job, &mut up, before, size);
                 ctx.request_repaint_after(Duration::from_millis(200));
                 if stop.load(Relaxed) {
                     kill_slot(&UPLOAD);
@@ -848,24 +961,28 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             let child = lk(&UPLOAD).take();
             let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code()).unwrap_or(-1);
             if stop.load(Relaxed) {
-                return Err("Backup cancelado. O que já foi enviado ficou na nuvem; rodar de novo continua de onde parou.".into());
+                return Err("Backup cancelado. O que já foi enviado ficou na nuvem; um backup novo começa do zero, em outra pasta.".into());
             }
-            match code {
-                0 | 9 => break,
-                // 6/2/4: some files failed (already listed); the rest went up.
-                2 | 4 | 6 => break,
-                // 5: temporary error after rclone's own retries (connection lost): wait and try again.
-                5 | -1 if attempt < 3 => {
-                    lk(job).phase = format!("Sem conexão. Tentando de novo em 30 s... ({last_err})");
-                    for _ in 0..30 {
-                        if stop.load(Relaxed) {
-                            return Err("Backup cancelado.".into());
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
+            let next = after_exit(code, attempt);
+            if next == Next::Retry {
+                lk(job).phase = format!("Sem conexão. Tentando de novo em 30 s... ({})", up.last);
+                for _ in 0..30 {
+                    if stop.load(Relaxed) {
+                        return Err("Backup cancelado.".into());
                     }
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                _ => return Err(format!("O envio falhou (rclone {code}). {last_err}")),
+                continue;
             }
+            let why = up.last.clone();
+            let mut j = lk(job);
+            let (items, failed) = up.close(&next, src, &j.skipped);
+            j.skipped.extend(items);
+            if next == Next::Fail {
+                return Err(format!("O envio falhou (rclone {code}). {why}"));
+            }
+            failure = failed.or(failure);
+            break;
         }
         before += size;
         lk(job).done_bytes = before;
@@ -876,7 +993,8 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     std::fs::write(&local_report, report(&lk(job))).map_err(|e| e.to_string())?;
     let _ = rclone().arg("copyto").arg(&local_report).arg(format!("{root}/Relatório do backup.txt")).status();
     lk(job).report = Some(local_report);
-    Ok(())
+    let sent = lk(job).done_files;
+    cloud_end(sent, failure)
 }
 
 fn report(j: &Job) -> String {
@@ -1231,7 +1349,7 @@ impl Backup {
         ui.add_space(8.0);
         let how = match self.provider {
             Provider::S3 => "Use as chaves de um bucket S3 (AWS, Backblaze B2, Wasabi, Cloudflare R2...). Elas ficam só neste computador.",
-            _ => "Usamos o rclone (gratuito, código aberto) para enviar: ao conectar, o login é feito no navegador, sem senha aqui. Envios interrompidos continuam de onde pararam.",
+            _ => "Usamos o rclone (gratuito, código aberto) para enviar: ao conectar, o login é feito no navegador, sem senha aqui. Se a conexão cair, o programa tenta de novo sozinho algumas vezes. Um backup novo começa do zero, em outra pasta.",
         };
         ui.add(egui::Label::new(RichText::new(how).size(12.5).color(p.muted)).wrap());
     }
@@ -1341,6 +1459,115 @@ fn backup_mirror_and_zip_skip_unreadable() {
     let plan = Plan { sources: vec![("Src".into(), root.clone())], total_bytes: 0, total_files: 0, mode: Mode::Local, dest: Some(dst.clone()), zip: false, provider: Provider::OneDrive, bucket: String::new() };
     assert!(run_local(&plan, &Arc::new(Mutex::new(Job::default())), &AtomicBool::new(false), &egui::Context::default()).is_err());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Sends the folder "/d/Fotos", where `walk` found `found`: rclone prints `lines` and ends with `code`.
+/// Returns what goes to "não copiados", the files counted as saved and how the whole backup ends.
+#[cfg(test)]
+fn cloud_result(found: &[&str], lines: &[&str], code: i32) -> (Vec<(String, String)>, u64, Result<(), String>) {
+    let job = Mutex::new(Job::default());
+    let mut up = Upload { pending: found.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+    lines.iter().for_each(|l| parse_rclone(l, &job, &mut up, 0, 0));
+    let (items, failure) = up.close(&after_exit(code, 3), Path::new("/d/Fotos"), &[]);
+    let sent = job.into_inner().unwrap().done_files;
+    (items.into_iter().map(|(p, why)| (p.replace('\\', "/"), why)).collect(), sent, cloud_end(sent, failure))
+}
+
+#[cfg(test)]
+fn listed(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items.iter().map(|(p, why)| (p.to_string(), why.to_string())).collect()
+}
+
+/// A line as rclone 1.76 prints it (`--use-json-log -vv`).
+#[cfg(test)]
+fn log_line(level: &str, msg: &str, object: &str) -> String {
+    serde_json::json!({"level": level, "msg": msg, "object": object, "objectType": "*local.Object", "source": "operations/copy.go:387"}).to_string()
+}
+
+#[test]
+fn rclone_errors_are_one_per_file_and_vanish_when_it_uploads() {
+    let found = ["sub/a.txt", "b.txt"];
+    let (a1, a2) = (log_line("error", "Failed to copy: first", "sub/a.txt"), log_line("error", "Failed to copy: in use", "sub/a.txt"));
+    let b = log_line("error", "Failed to copy: in use", "b.txt");
+    let round = r#"{"level":"error","msg":"Attempt 1/5 failed with 2 errors and: in use","source":"cmd/cmd.go:283"}"#;
+    let end = r#"{"level":"notice","msg":"Failed to copy: in use","source":"cmd/cmd.go:334"}"#;
+    let a_listed = listed(&[("/d/Fotos/sub/a.txt", "Failed to copy: in use")]);
+    for copied in ["Copied (new)", "Multi-thread Copied (new)"] {
+        let ok = log_line("info", copied, "b.txt");
+        assert_eq!(cloud_result(&found, &[&a1, &b, round, &a2, &ok, round, end], 1), (a_listed.clone(), 1, Ok(())));
+    }
+    // Everything went up in the end: nothing to list.
+    let (a_ok, b_ok) = (log_line("info", "Copied (new)", "sub/a.txt"), log_line("info", "Copied (new)", "b.txt"));
+    assert_eq!(cloud_result(&found, &[&a1, &b, round, &b_ok, &a_ok], 0), (vec![], 2, Ok(())));
+}
+
+/// Exit code 0 isn't proof: rclone skips some files (links, OneDrive's on Windows, names equal but for case) without an error.
+#[test]
+fn files_rclone_does_not_confirm_are_listed() {
+    let (a_ok, a_err) = (log_line("info", "Copied (new)", "sub/a.txt"), log_line("error", "Failed to copy: in use", "b.txt"));
+    let found = ["sub/a.txt", "b.txt", "sub/c.txt"];
+    let c = ("/d/Fotos/sub/c.txt", "o envio não confirmou este arquivo");
+    assert_eq!(cloud_result(&found, &[&a_ok], 0), (listed(&[("/d/Fotos/b.txt", c.1), c]), 1, Ok(())));
+    // Partial, and errors that stop the backup: a file with its own error isn't repeated.
+    for code in [1, 3, 4, 6, 2, 7, 5, -1] {
+        assert_eq!(cloud_result(&found, &[&a_ok, &a_err], code).0, listed(&[("/d/Fotos/b.txt", "Failed to copy: in use"), c]), "code {code}");
+    }
+    // A file `walk` didn't count (only in the cloud) can't stand in for a missing one.
+    let other = log_line("info", "Copied (new)", "other.txt");
+    assert_eq!(cloud_result(&["b.txt"], &[&other], 0).0, listed(&[("/d/Fotos/b.txt", c.1)]));
+}
+
+#[test]
+fn files_already_in_the_cloud_and_odd_names_are_confirmed() {
+    // Uploaded by an earlier attempt whose "Copied" line was lost.
+    let same = log_line("debug", "Unchanged skipping", "a.txt");
+    assert_eq!(cloud_result(&["a.txt"], &[&same], 0), (vec![], 1, Ok(())));
+    // Confirmed by one attempt and seen again by the next: one file.
+    assert_eq!(cloud_result(&["a.txt"], &[&log_line("info", "Copied (new)", "a.txt"), &same], 0), (vec![], 1, Ok(())));
+    // rclone on Windows shows these characters, common in downloaded videos, as the ones Windows forbids.
+    let video = log_line("info", "Copied (new)", "aulas/Vídeo: o que é? | \"1\".mp4");
+    let dot = log_line("info", "Copied (new)", "fim.");
+    assert_eq!(cloud_result(&["aulas/Vídeo： o que é？ ｜ ＂1＂.mp4", "fim．"], &[&video, &dot], 0), (vec![], 2, Ok(())));
+}
+
+/// A failure without a file name still has to be listed, with rclone's last words.
+#[test]
+fn cloud_failure_without_a_file_lists_the_folder() {
+    let folder = |why: &str| listed(&[("/d/Fotos", why)]);
+    let critical = r#"{"level":"critical","msg":"Failed to create file system: token expired","source":"cmd/cmd.go:148"}"#;
+    let stats = r#"{"level":"notice","msg":"Transferred: 0 B","stats":{"bytes":0},"source":"accounting/stats.go:1"}"#;
+    for code in [1, 7] {
+        assert_eq!(cloud_result(&[], &[stats, critical, stats], code).0, folder("Failed to create file system: token expired"));
+    }
+    // Older rclone versions print the last message as plain text.
+    assert_eq!(cloud_result(&[], &["2026/12/24 10:16:48 Failed to copy: quota\n", "\n"], 1).0, folder("2026/12/24 10:16:48 Failed to copy: quota"));
+    // An error about the whole folder isn't a file called "Local file system at ...".
+    let root = r#"{"level":"error","msg":"error reading source root directory: directory not found","object":"Local file system at /d/Fotos","objectType":"*local.Fs","source":"march/march.go:568"}"#;
+    assert_eq!(cloud_result(&[], &[root, root], 3).0, folder("error reading source root directory: directory not found"));
+    assert_eq!(cloud_result(&[], &[], 1).0.len(), 1);
+    // What `walk` already listed isn't repeated.
+    let up = Upload { pending: ["a.txt".to_string()].into(), ..Default::default() };
+    let path = Path::new("/d/Fotos").join("a.txt").display().to_string();
+    assert_eq!(up.close(&Next::Done, Path::new("/d/Fotos"), &[(path, "x".into())]).0, vec![]);
+}
+
+/// An expired account fails every folder with code 1: that isn't a finished backup.
+#[test]
+fn nothing_sent_is_an_error() {
+    let critical = r#"{"level":"critical","msg":"token expired","source":"cmd/cmd.go:148"}"#;
+    assert_eq!(cloud_result(&["a.txt"], &[critical], 1).2, Err("Nenhum arquivo foi enviado. token expired".into()));
+    assert!(cloud_result(&["a.txt"], &[], 0).2.is_err());
+    assert!(cloud_result(&[], &[], 0).2.is_ok(), "an empty folder is fine");
+}
+
+#[test]
+fn rclone_exit_codes() {
+    for (codes, want) in [(&[0, 9][..], Next::Done), (&[1, 3, 4, 6], Next::Partial), (&[5, -1], Next::Retry), (&[2, 7, 8, 10, 11, 99], Next::Fail)] {
+        for c in codes {
+            assert_eq!(after_exit(*c, 1), want, "code {c}");
+        }
+    }
+    assert_eq!((after_exit(5, 2), after_exit(5, 3), after_exit(-1, 3)), (Next::Retry, Next::Fail, Next::Fail));
 }
 
 /// Runs a local backup of `folders` the way the "Iniciar backup" button does.
