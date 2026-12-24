@@ -49,6 +49,8 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Ubuntu, Linux Mint e Debian:** baixa a versão mais recente do site oficial, com barra de progresso, botão de cancelar e conferência do SHA-256.
 - Lista apenas pendrives; o disco do Windows nunca aparece. HDs e SSDs externos ficam ocultos (o programa diz quantos) e só aparecem, com um selo de aviso, ao marcar **Mostrar também HDs e SSDs externos**. Use essa opção se o seu pendrive não estiver na lista: alguns se identificam como disco fixo.
 - Antes de apagar, pede uma **confirmação explícita**.
+- Não grava enquanto um backup (em disco, pendrive ou nuvem) estiver em andamento, e o backup não começa durante uma gravação. Baixar a ISO continua liberado.
+- Fechar o programa no meio de uma gravação ou de um backup pede confirmação; depois ele espera o trabalho parar antes de fechar.
 - Etapas visíveis: Baixar ISO → Formatar pendrive → Gravar arquivos → Concluído.
 - Grava em **UEFI + Legacy (MBR)** ou **só UEFI (GPT)**.
 

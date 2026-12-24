@@ -56,6 +56,8 @@ struct Job {
     error: Option<String>,
     finished: bool,
     iso: Option<PathBuf>,
+    /// Process id of the write script and when it started (seconds since 1970).
+    script: Option<(u32, u64)>,
 }
 
 pub struct UsbTab {
@@ -70,11 +72,13 @@ pub struct UsbTab {
     job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant, bool, Source)>,
     confirm: bool,
     agree: bool,
+    /// A backup is running, maybe to or from this very drive. Set by `App` before each frame.
+    pub(super) backup_running: bool,
 }
 
 impl Default for UsbTab {
     fn default() -> Self {
-        Self { source: Source::Windows11, iso: None, usbs: None, listing: None, usb: None, show_external: false, gpt: false, job: None, confirm: false, agree: false }
+        Self { source: Source::Windows11, iso: None, usbs: None, listing: None, usb: None, show_external: false, gpt: false, job: None, confirm: false, agree: false, backup_running: false }
     }
 }
 
@@ -358,6 +362,40 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// `root` and everything started from it, given each process' (id, parent, start time). Windows keeps the parent's id
+/// after it dies, so what a dead script left running is found too; but it also reuses ids, and then a process older
+/// than its parent, or than the script (`since`), is somebody else's.
+fn family(all: &[(u32, Option<u32>, u64)], root: u32, since: u64) -> Vec<u32> {
+    let start = |id: u32| all.iter().find(|p| p.0 == id).map(|p| p.2);
+    let mut got = vec![root];
+    let mut i = 0;
+    while i < got.len() {
+        let oldest = start(got[i]).unwrap_or(since).max(since);
+        let new: Vec<u32> = all.iter().filter(|(id, parent, t)| *parent == Some(got[i]) && *t >= oldest && !got.contains(id)).map(|p| p.0).collect();
+        got.extend(new);
+        i += 1;
+    }
+    // Two seconds of slack for the script itself: the system's clock for processes may be a little behind ours.
+    got.retain(|id| start(*id).is_some_and(|t| t >= since.saturating_sub(2)));
+    got
+}
+
+/// Ends the write script and all it started, even if the script itself is already gone.
+fn kill_family(root: u32, since: u64) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut sys) = System::new() else { return };
+    // Twice: something may have started while the first round was ending the others.
+    for _ in 0..2 {
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let all: Vec<_> = sys.processes().values().map(|p| (p.pid().as_u32(), p.parent().map(Pid::as_u32), p.start_time())).collect();
+        for id in family(&all, root, since) {
+            if let Some(p) = sys.processes().get(&Pid::from_u32(id)) {
+                p.kill();
+            }
+        }
+    }
+}
+
 /// Hands each line `child` prints to `line` until it closes its output. Returns false when `stop` came first,
 /// with the process tree already killed. The output is read on another thread, so a program that stays silent
 /// (DISM, for minutes) doesn't hide the cancel. That thread is never waited for: it ends when the pipe closes,
@@ -410,11 +448,13 @@ fn write_script(iso: &std::path::Path, usb: &Usb, gpt: bool) -> String {
 #[cfg(windows)]
 fn write_usb(iso: &std::path::Path, usb: &Usb, gpt: bool, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
     let q = |s: &str| s.replace('\'', "''");
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut child = super::ps_command(&write_script(iso, usb, gpt))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Não foi possível iniciar o PowerShell: {e}"))?;
+    lk(job).script = Some((child.id(), since));
     // Drain stderr on its own thread so a full pipe can never stall PowerShell; keep it for the error message.
     let mut err_pipe = child.stderr.take();
     let stderr = std::thread::spawn(move || {
@@ -589,9 +629,20 @@ impl UsbTab {
         self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished)
     }
 
+    /// A drive is being written, or will be as soon as the download of the same job ends.
+    pub(super) fn writing(&self) -> bool {
+        self.job.as_ref().is_some_and(|(j, .., download_only, _)| !download_only && !lk(j).finished)
+    }
+
+    /// Is there everything needed to create the drive? `allowed`: on Windows, as administrator.
+    fn can_create(&self, allowed: bool) -> bool {
+        let ready = self.iso.is_some() || matches!(self.source, Source::Linux(_));
+        allowed && ready && self.usb.is_some() && !self.backup_running
+    }
+
     fn start(&mut self, ctx: &egui::Context, download_only: bool) {
-        // Whatever the screen allows, never two jobs on the same drive.
-        if self.busy() {
+        // Whatever the screen allows, never two jobs on the same drive, nor a write over a backup.
+        if self.busy() || (self.backup_running && !download_only) {
             return;
         }
         let job = Arc::new(Mutex::new(Job { iso: self.iso.clone(), ..Default::default() }));
@@ -627,6 +678,24 @@ impl UsbTab {
         self.job = Some((job, stop, Instant::now(), download_only, source));
     }
 
+    /// The program is closing without waiting any longer: ends the write script and everything it started.
+    /// Gives up after a few seconds, because this can't hold the window either.
+    pub(super) fn stop_now(&self) {
+        let Some((j, s, ..)) = &self.job else { return };
+        s.store(true, Relaxed);
+        let (finished, script) = {
+            let j = lk(j);
+            (j.finished, j.script)
+        };
+        let Some((id, since)) = script.filter(|_| !finished) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            kill_family(id, since);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+
     fn refresh(&mut self) {
         let slot = Arc::new(Mutex::new(None));
         let s = slot.clone();
@@ -635,7 +704,7 @@ impl UsbTab {
     }
 
     /// Asks the worker to stop. Only a download frees the screen right away.
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         let Some((j, s, ..)) = &self.job else { return };
         let mut j = lk(j);
         if j.finished {
@@ -692,20 +761,23 @@ impl UsbTab {
         let canceling = busy && self.job.as_ref().is_some_and(|(_, s, ..)| s.load(Relaxed));
         self.adopt_iso();
 
-        let ready = self.iso.is_some() || matches!(self.source, Source::Linux(_));
         let mut create = false;
         let mut cancel = false;
         tema::page_header(ui, "Pendrive de instalação", "Baixe o Windows ou Linux e crie um pendrive bootável (UEFI e Legacy)", |ui| {
             if busy {
                 cancel = ui.add_enabled(!canceling, tema::danger("stop", if canceling { "Cancelando..." } else { "Cancelar" })).clicked();
             } else {
-                create = ui.add_enabled(cfg!(windows) && super::is_admin() && ready && self.usb.is_some(), tema::danger("usb", "Criar pendrive bootável")).clicked();
+                create = ui.add_enabled(self.can_create(cfg!(windows) && super::is_admin()), tema::danger("usb", "Criar pendrive bootável")).clicked();
             }
         });
         if !cfg!(windows) {
             super::notice(ui, "A gravação do pendrive funciona apenas no Windows. Neste computador dá para baixar a ISO.");
         } else if !super::is_admin() {
             super::admin_notice(ui, "Para formatar e gravar o pendrive é preciso permissão de administrador.", 4);
+        }
+        if self.backup_running {
+            super::notice(ui, "Há um backup em andamento. Para não apagar um disco que ele está usando, o pendrive só pode ser criado quando o backup terminar.");
+            self.confirm = false;
         }
         if cancel {
             self.cancel();
@@ -1258,4 +1330,107 @@ fn verbatim_prefix_is_removed() {
 #[test]
 fn free_space_of_the_temp_folder_is_known() {
     assert!(free_space(&std::env::temp_dir()).is_some());
+}
+
+/// Puts in `t` a job that only ends when the second function returned is called; the first tells if it was canceled.
+#[cfg(test)]
+pub(super) fn fake_job(t: &mut UsbTab, step: usize, download_only: bool) -> (impl Fn() -> bool + use<>, impl Fn() + use<>) {
+    let (job, stop) = (Arc::new(Mutex::new(Job { step, ..Default::default() })), Arc::new(AtomicBool::new(false)));
+    t.job = Some((job.clone(), stop.clone(), Instant::now(), download_only, t.source));
+    let s = stop.clone();
+    (move || s.load(Relaxed), move || finish(&job, &stop, Ok(()), download_only))
+}
+
+/// Regression: the drive receiving the backup could be erased.
+#[test]
+fn a_running_backup_blocks_the_drive_but_not_the_download() {
+    let ctx = egui::Context::default();
+    // This ISO doesn't exist: the worker gives up before touching any drive.
+    let mut t = UsbTab { iso: Some("/x/nao-existe.iso".into()), usbs: Some(vec![pendrive()]), usb: Some(pendrive()), ..Default::default() };
+    assert!(t.can_create(true));
+    t.backup_running = true;
+    assert!(!t.can_create(true));
+    // The confirmation was already open.
+    (t.confirm, t.agree) = (true, true);
+    let texts = screen_texts(|ui| t.ui(ui));
+    assert!(texts.contains("Há um backup em andamento") && !texts.contains("Apagar e criar"), "{texts}");
+    t.start(&ctx, false);
+    assert!(t.job.is_none(), "started over a running backup");
+    t.start(&ctx, true);
+    assert!(t.job.is_some(), "a download touches no drive");
+    t.job = None;
+    t.backup_running = false;
+    assert!(!screen_texts(|ui| t.ui(ui)).contains("Há um backup"));
+    t.start(&ctx, false);
+    assert!(t.job.is_some());
+}
+
+#[test]
+fn a_job_that_will_write_counts_from_the_download_on() {
+    let mut t = UsbTab::default();
+    assert!(!t.writing());
+    for step in [0, 1, 2] {
+        let (_, end) = fake_job(&mut t, step, false);
+        assert!(t.writing(), "step {step}");
+        if step > 0 {
+            t.cancel();
+            assert!(t.writing(), "still canceling, step {step}");
+        }
+        end();
+        assert!(!t.writing(), "step {step}");
+    }
+    let _job = fake_job(&mut t, 0, true);
+    assert!(!t.writing(), "only a download");
+}
+
+#[test]
+fn family_finds_orphans_but_not_older_processes() {
+    // 10 is the script, already dead: robocopy (11) and DISM (12) still have it as parent; 13 is DISM's.
+    // 20 is an old program whose dead parent had the same id 10; 21 is its child, and 1 is unrelated.
+    let all = [(1, None, 5), (13, Some(12), 102), (11, Some(10), 100), (12, Some(10), 101), (20, Some(10), 50), (21, Some(20), 200)];
+    assert_eq!(family(&all, 10, 100), [11, 12, 13]);
+    // Alive, it comes first, so it can't start anything else.
+    assert_eq!(family(&[&all[..], &[(10, Some(1), 100)]].concat(), 10, 100), [10, 11, 12, 13]);
+    // DISM (11) got the id of a dead program whose child (30) is older than DISM, though newer than the script.
+    assert_eq!(family(&[(10, Some(1), 100), (11, Some(10), 200), (30, Some(11), 150)], 10, 100), [10, 11]);
+    // The system's clock for processes may be a little behind ours: that spares nobody but the script.
+    assert_eq!(family(&[(10, None, 99), (11, Some(10), 100), (12, Some(10), 99)], 10, 100), [10, 11]);
+    // The id now belongs to an older process, or to nobody.
+    assert_eq!(family(&[(10, None, 7)], 10, 100), Vec::<u32>::new());
+}
+
+/// The last resort of closing: the script and what it started die, even if the worker is stuck.
+#[cfg(unix)]
+#[test]
+fn stop_now_ends_the_script_and_what_it_started() {
+    use std::io::BufRead;
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 1;
+    let mut child = std::process::Command::new("sh").args(["-c", "sleep 30 & echo $!; wait"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut grandchild = String::new();
+    out.read_line(&mut grandchild).unwrap();
+    let mut t = UsbTab::default();
+    let (canceled, end) = fake_job(&mut t, 2, false);
+    lk(&t.job.as_ref().unwrap().0).script = Some((child.id(), since));
+    // Whatever way the window closes, the program ends by dropping `App`.
+    let mut app = super::App::new(None, 0);
+    app.usb = t;
+    drop(app);
+    assert!(canceled());
+    child.wait().unwrap();
+    // The "sleep" held the other end of the pipe: it closes only when that one is gone too.
+    let t0 = Instant::now();
+    out.read_line(&mut grandchild).unwrap();
+    assert!(t0.elapsed().as_secs() < 5, "the grandchild outlived it");
+    end();
+    // A finished job has nothing to kill: its process id may already be somebody else's.
+    let mut t = UsbTab::default();
+    let (_, end) = fake_job(&mut t, 2, false);
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    lk(&t.job.as_ref().unwrap().0).script = Some((other.id(), since));
+    end();
+    t.stop_now();
+    assert!(other.try_wait().unwrap().is_none());
+    let _ = other.kill();
+    let _ = other.wait();
 }

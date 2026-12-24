@@ -1171,11 +1171,13 @@ pub struct Backup {
     conn: Option<Arc<Mutex<Option<Result<(), String>>>>>,
     conn_msg: Option<Result<String, String>>,
     job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant)>,
+    /// A drive is being erased and written. Set by `App` before each frame.
+    pub(super) usb_writing: bool,
 }
 
 impl Default for Backup {
     fn default() -> Self {
-        Self { folders: None, loading: None, mode: Mode::Local, zip: false, dest: None, provider: Provider::OneDrive, s3: { let (gid, gsecret) = google_creds(); S3 { gid, gsecret, ..Default::default() } }, conn: None, conn_msg: None, job: None }
+        Self { folders: None, loading: None, mode: Mode::Local, zip: false, dest: None, provider: Provider::OneDrive, s3: { let (gid, gsecret) = google_creds(); S3 { gid, gsecret, ..Default::default() } }, conn: None, conn_msg: None, job: None, usb_writing: false }
     }
 }
 
@@ -1201,7 +1203,25 @@ impl Backup {
         t
     }
 
+    pub(super) fn running(&self) -> bool {
+        self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished)
+    }
+
+    /// Is there everything needed to start? `scanned`: the size of every folder is known.
+    fn can_start(&self, scanned: bool) -> bool {
+        let any = self.folders.iter().flatten().any(|f| f.on);
+        let ready_dest = match self.mode {
+            Mode::Local => self.dest.is_some(),
+            Mode::Cloud => connected(self.provider) && (self.provider != Provider::S3 || !self.s3.bucket.trim().is_empty()),
+        };
+        any && ready_dest && scanned && self.conn.is_none() && !self.usb_writing
+    }
+
     fn start(&mut self, ctx: &egui::Context) {
+        // Whatever the screen allows.
+        if self.usb_writing {
+            return;
+        }
         let (bytes, files, _) = self.totals();
         let on: Vec<&Folder> = self.folders.iter().flatten().filter(|f| f.on).collect();
         let names = unique_names(&on.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
@@ -1230,7 +1250,7 @@ impl Backup {
     }
 
     /// Only asks: the worker marks the job finished once it really stopped, saying what was left behind.
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         let Some((j, s, _)) = &self.job else { return };
         {
             let j = lk(j);
@@ -1264,23 +1284,20 @@ impl Backup {
         if !scanned || self.loading.is_some() || self.conn.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
-        let busy = self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished);
+        let busy = self.running();
         let canceling = busy && self.job.as_ref().is_some_and(|(_, s, _)| s.load(Relaxed));
-        let any = self.folders.iter().flatten().any(|f| f.on);
-        let ready_dest = match self.mode {
-            Mode::Local => self.dest.is_some(),
-            Mode::Cloud => connected(self.provider) && (self.provider != Provider::S3 || !self.s3.bucket.trim().is_empty()),
-        };
-
         let mut go = false;
         let mut cancel = false;
         tema::page_header(ui, "Backup antes de formatar", "Salve seus arquivos em outro disco, pendrive ou na nuvem", |ui| {
             if busy {
                 cancel = ui.add_enabled(!canceling, tema::danger("stop", if canceling { "Cancelando..." } else { "Cancelar" })).clicked();
             } else {
-                go = ui.add_enabled(any && ready_dest && scanned && self.conn.is_none(), tema::primary("cloud-upload", "Iniciar backup")).clicked();
+                go = ui.add_enabled(self.can_start(scanned), tema::primary("cloud-upload", "Iniciar backup")).clicked();
             }
         });
+        if self.usb_writing {
+            super::notice(ui, "Um pendrive está sendo gravado. O backup só pode começar quando a gravação terminar.");
+        }
         if go {
             self.start(ui.ctx());
         }
@@ -2123,4 +2140,70 @@ fn stale_auth_process_is_killed_and_port_check_works() {
     stop_auth();
     assert!(lk(&AUTH).is_none());
     assert!(AUTH_CANCEL.load(Relaxed));
+}
+
+/// A screen with everything filled in, ready for "Iniciar backup".
+#[cfg(test)]
+pub(super) fn fill(b: &mut Backup, src: &Path, dest: &Path) {
+    (b.folders, b.dest) = (Some(vec![Folder::new("Docs".into(), src.into(), true)]), Some(dest.into()));
+    while !b.totals().2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Puts in `b` a job that only ends when the second function returned is called; the first tells if it was canceled.
+#[cfg(test)]
+pub(super) fn fake_job(b: &mut Backup, cloud: bool) -> (impl Fn() -> bool + use<>, impl Fn() + use<>) {
+    let (job, stop) = (Arc::new(Mutex::new(Job::default())), Arc::new(AtomicBool::new(false)));
+    b.mode = if cloud { Mode::Cloud } else { Mode::Local };
+    b.folders.get_or_insert_default();
+    b.job = Some((job.clone(), stop.clone(), Instant::now()));
+    let s = stop.clone();
+    (move || s.load(Relaxed), move || finish(&job, &stop, Ok(())))
+}
+
+/// The most important words of the program: only for a backup with everything in it.
+#[test]
+fn safe_to_format_only_when_everything_was_saved() {
+    let item = || vec![("/d/a.txt".to_string(), "em uso".to_string())];
+    let no_space = || Err("disco cheio".to_string());
+    for (skipped, res, canceled, finished, safe) in [
+        (vec![], Ok(()), false, true, true),
+        (item(), Ok(()), false, true, false),
+        (vec![], no_space(), false, true, false),
+        (item(), no_space(), false, true, false),
+        (vec![], Ok(()), true, true, false),
+        (vec![], Err(CANCELED.to_string()), true, true, false),
+        (item(), Ok(()), true, true, false),
+        (vec![], Ok(()), false, false, false),
+    ] {
+        let mut b = Backup::default();
+        let job = Mutex::new(Job { dest: "/x".into(), done_files: 3, skipped, ..Default::default() });
+        let case = format!("skipped={} {res:?} canceled={canceled} finished={finished}", lk(&job).skipped.len());
+        if finished {
+            finish(&job, &AtomicBool::new(canceled), res);
+        }
+        (b.folders, b.job) = (Some(vec![]), Some((Arc::new(job), Arc::new(AtomicBool::new(canceled)), Instant::now())));
+        let texts = super::usb::screen_texts(|ui| b.ui(ui));
+        assert_eq!(texts.contains("Pode formatar com segurança"), safe, "{case}: {texts}");
+        assert_eq!(texts.contains("Backup concluído"), safe || case.starts_with("skipped=1 Ok(()) canceled=false"), "{case}: {texts}");
+    }
+}
+
+#[test]
+fn a_drive_being_written_blocks_the_backup() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut b = Backup::default();
+    // The destination inside the source is refused by the worker: nothing is copied here.
+    fill(&mut b, &root, &root);
+    assert!(b.can_start(true));
+    b.usb_writing = true;
+    assert!(!b.can_start(true));
+    b.start(&egui::Context::default());
+    assert!(b.job.is_none(), "started over a drive being written");
+    b.usb_writing = false;
+    b.start(&egui::Context::default());
+    assert!(b.job.is_some());
+    let _ = std::fs::remove_dir_all(&root);
 }

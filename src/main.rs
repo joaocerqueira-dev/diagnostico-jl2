@@ -2,7 +2,9 @@
 
 use eframe::egui;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 mod otimizar;
 mod pdf;
@@ -188,9 +190,29 @@ struct App {
     usb: usb::UsbTab,
     backup: backup::Backup,
     etiqueta: Option<etiqueta::Etiqueta>,
+    closing: Closing,
 }
 
+/// What happens to the window when there is work that can't just be dropped.
+#[derive(PartialEq, Debug)]
+enum Closing {
+    No,
+    /// The person asked to close and hasn't answered yet.
+    Asking,
+    /// Canceled at this time: closes when the work stops.
+    Waiting(Instant),
+    /// Nothing holds the window any more.
+    Now,
+}
+
+/// How long closing waits for the canceled work before ending it by force.
+const CLOSE_LIMIT: Duration = Duration::from_secs(15);
+
 impl App {
+    fn new(shot: Option<String>, tab: usize) -> Self {
+        App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None, closing: Closing::No }
+    }
+
     fn start(&mut self) {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -203,7 +225,99 @@ impl App {
 }
 
 
+impl App {
+    /// "Fechar o programa?" and, after the yes, the wait for the canceled work.
+    fn closing_modal(&mut self, ctx: &egui::Context) {
+        if !matches!(self.closing, Closing::Asking | Closing::Waiting(_)) {
+            return;
+        }
+        let waiting = self.closing != Closing::Asking;
+        let p = tema::c();
+        let (mut yes, mut no) = (false, false);
+        egui::Modal::new(egui::Id::unique("closing")).frame(tema::card(false).inner_margin(24)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.horizontal(|ui| {
+                tema::icon(ui, "triangle-warning", p.danger, 40.0);
+                ui.label(egui::RichText::new(if waiting { "Encerrando..." } else { "Fechar o programa?" }).size(20.0).family(tema::bold()));
+            });
+            ui.add_space(10.0);
+            if waiting {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(p.accent));
+                    ui.label(format!("O programa fecha sozinho assim que o trabalho parar (no máximo {} segundos).", CLOSE_LIMIT.as_secs()));
+                });
+                return;
+            }
+            if self.usb.writing() {
+                ui.label("A gravação do pendrive será interrompida. Se ele já começou a ser apagado, ficará incompleto: formate-o antes de usar.");
+                ui.add_space(8.0);
+            }
+            if self.backup.running() {
+                ui.label("O backup será interrompido e ficará incompleto: não formate este computador contando com ele.");
+                ui.add_space(8.0);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                yes = ui.add(tema::danger("stop", "Interromper e fechar")).clicked();
+                no = ui.add(tema::ghost("rotate-right", "Continuar trabalhando")).clicked();
+            });
+        });
+        if yes {
+            self.usb.cancel();
+            self.backup.cancel();
+            self.closing = Closing::Waiting(Instant::now());
+            ctx.request_repaint();
+        } else if no || (!waiting && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            self.closing = Closing::No;
+        }
+    }
+}
+
+/// Whatever way the window closed, no script may go on writing to the drive. `Backup` does the same for rclone.
+impl Drop for App {
+    fn drop(&mut self) {
+        self.usb.stop_now();
+    }
+}
+
 impl eframe::App for App {
+    /// Runs before every frame, and also while the window is minimized, when `ui` doesn't.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Jobs only start in `ui`, on this same thread, so these are still true when a button is clicked.
+        self.usb.backup_running = self.backup.running();
+        self.backup.usb_writing = self.usb.writing();
+        let working = self.usb.writing() || self.backup.running();
+        WORKING.store(working, Relaxed);
+        if !working {
+            match self.closing {
+                Closing::Waiting(_) => {
+                    self.closing = Closing::Now;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Closing::Asking => self.closing = Closing::No,
+                _ => {}
+            }
+            return;
+        }
+        if self.closing != Closing::Now && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.closing == Closing::No {
+                self.closing = Closing::Asking;
+                // Closed from the taskbar: the question has to be seen.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if let Closing::Waiting(since) = self.closing {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if since.elapsed() >= CLOSE_LIMIT {
+                self.usb.stop_now();
+                self.closing = Closing::Now;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(rx) = &self.rx {
@@ -345,6 +459,7 @@ impl eframe::App for App {
                 });
             });
         });
+        self.closing_modal(&ctx);
     }
 }
 
@@ -464,7 +579,8 @@ fn notice(ui: &mut egui::Ui, text: &str) {
 fn admin_notice(ui: &mut egui::Ui, text: &str, tab: usize) {
     banner(ui, text, |ui| {
         #[cfg(windows)]
-        if ui.add(tema::secondary("shield-check", "Abrir como administrador")).clicked() {
+        // The new copy wouldn't know about the work of this one, which has to close.
+        if ui.add_enabled(!WORKING.load(Relaxed), tema::secondary("shield-check", "Abrir como administrador")).on_disabled_hover_text("Espere o backup ou a gravação terminar.").clicked() {
             relaunch_as_admin(ui.ctx(), tab);
         }
     });
@@ -540,7 +656,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             tema::apply(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None };
+            let mut app = App::new(shot, tab);
             app.start();
             Ok(Box::new(app))
         }),
@@ -556,6 +672,9 @@ fn is_win7() -> bool {
     *W.get_or_init(|| cfg!(windows) && sysinfo::System::kernel_version().ok().and_then(|v| v.rsplit('.').next()?.trim().parse::<u32>().ok()).is_some_and(|b| b < 9200))
 }
 
+/// A backup or a drive is being written (see `App::logic`).
+static WORKING: AtomicBool = AtomicBool::new(false);
+
 /// Set at start-up when Windows PowerShell is older than 3.0 (a Windows 7 without WMF 5.1): the scripts can't run.
 static OLD_PS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const WMF_URL: &str = "https://www.microsoft.com/en-us/download/details.aspx?id=54616";
@@ -564,4 +683,179 @@ const WMF_URL: &str = "https://www.microsoft.com/en-us/download/details.aspx?id=
 fn host_name() -> &'static str {
     static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     H.get_or_init(|| sysinfo::System::host_name().unwrap_or_default())
+}
+
+/// The whole program without a window, run the way eframe does.
+#[cfg(test)]
+struct Window {
+    app: App,
+    ctx: egui::Context,
+    /// The window was asked to close: the X, or the program itself in the last frame.
+    close: bool,
+    closed: bool,
+}
+
+#[cfg(test)]
+impl Window {
+    fn new(tab: usize) -> Self {
+        let ctx = egui::Context::default();
+        tema::apply(&ctx);
+        Window { app: App::new(None, tab), ctx, close: false, closed: false }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        use eframe::App;
+        assert!(!self.closed, "nothing runs after the window closed");
+        let close = std::mem::take(&mut self.close);
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        if close {
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        }
+        let app = &mut self.app;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        self.closed = close && !commands.contains(&egui::ViewportCommand::CancelClose);
+        self.close = commands.contains(&egui::ViewportCommand::Close);
+        out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)) } else { None }).collect()
+    }
+
+    /// A modal needs a few frames to show up.
+    fn texts(&mut self) -> String {
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.frame(vec![]).into_iter().map(|(t, _)| t + "\n").collect()
+    }
+
+    fn click(&mut self, label: &str) {
+        self.texts();
+        let pos = self.frame(vec![]).into_iter().rev().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no \"{label}\" on the screen")).1;
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+    }
+}
+
+/// Regression: a backup could start on the drive being erased, and the other way around.
+#[test]
+fn backup_and_drive_exclude_each_other() {
+    let root = std::env::temp_dir().join(format!("jl2-lock-{}", std::process::id()));
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    for step in [0, 1, 2] {
+        let mut w = Window::new(5);
+        backup::fill(&mut w.app.backup, &src, &dst);
+        let (_, end) = usb::fake_job(&mut w.app.usb, step, false);
+        for canceling in [false, true] {
+            if canceling && step > 0 {
+                w.app.usb.cancel();
+            }
+            w.click("Iniciar backup");
+            let texts = w.texts();
+            assert!(texts.contains("Um pendrive está sendo gravado"), "step {step}: {texts}");
+            assert!(texts.contains("Iniciar backup") && std::fs::read_dir(&dst).unwrap().next().is_none(), "step {step}: {texts}");
+        }
+        end();
+        assert!(!w.texts().contains("Um pendrive está sendo gravado"));
+        w.click("Iniciar backup");
+        let t0 = Instant::now();
+        while w.app.backup.running() {
+            assert!(t0.elapsed().as_secs() < 30);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(w.texts().contains("Backup concluído"));
+        std::fs::remove_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+    }
+    // Only a download: nothing to wait for.
+    let mut w = Window::new(5);
+    let _job = usb::fake_job(&mut w.app.usb, 0, true);
+    assert!(!w.texts().contains("Um pendrive está sendo gravado"));
+    // The other way around, also while canceling. A cloud backup may be reading from the drive.
+    for cloud in [false, true] {
+        let mut w = Window::new(4);
+        let (_, end) = backup::fake_job(&mut w.app.backup, cloud);
+        assert!(w.texts().contains("Há um backup em andamento"), "cloud={cloud}");
+        w.app.backup.cancel();
+        assert!(w.texts().contains("Há um backup em andamento"), "cloud={cloud}");
+        end();
+        assert!(!w.texts().contains("Há um backup em andamento"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression: closing left PowerShell, robocopy and DISM writing to the drive.
+#[test]
+fn closing_with_work_running_asks_cancels_and_waits() {
+    for (job, what) in [(0, "gravação do pendrive"), (1, "backup"), (2, "backup")] {
+        let start = |w: &mut Window| -> (Box<dyn Fn() -> bool>, Box<dyn Fn()>) {
+            if job == 0 {
+                let (canceled, end) = usb::fake_job(&mut w.app.usb, 2, false);
+                (Box::new(canceled), Box::new(end))
+            } else {
+                let (canceled, end) = backup::fake_job(&mut w.app.backup, job == 2);
+                (Box::new(canceled), Box::new(end))
+            }
+        };
+        let mut w = Window::new(0);
+        let (canceled, end) = start(&mut w);
+        w.close = true;
+        let texts = w.texts();
+        assert!(!w.closed && !canceled(), "job {job}");
+        assert!(texts.contains("Fechar o programa?") && texts.contains(&format!("{what} será interrompid")), "{texts}");
+        // Changed their mind.
+        w.click("Continuar trabalhando");
+        assert!(!w.texts().contains("Fechar o programa?") && !canceled());
+        // Now for real: the X again while it waits changes nothing.
+        w.close = true;
+        w.click("Interromper e fechar");
+        assert!(canceled(), "job {job}");
+        w.close = true;
+        assert!(w.texts().contains("Encerrando"));
+        assert!(!w.closed, "job {job}: closed with the work still running");
+        end();
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.closed, "job {job}: stayed open after the work stopped");
+
+        // Work that never stops can't hold the window forever.
+        let mut w = Window::new(0);
+        let (canceled, _end) = start(&mut w);
+        w.app.closing = Closing::Waiting(Instant::now() - CLOSE_LIMIT + Duration::from_secs(5));
+        w.texts();
+        assert!(!w.closed);
+        w.app.closing = Closing::Waiting(Instant::now() - CLOSE_LIMIT);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.closed, "job {job}: held after the limit");
+        assert!(job != 0 || canceled(), "the write script was left running");
+    }
+}
+
+/// --screenshot and "Abrir como administrador" close the window by themselves.
+#[test]
+fn closing_without_work_is_immediate() {
+    let mut w = Window::new(0);
+    w.close = true;
+    w.frame(vec![]);
+    assert!(w.closed);
+    // A download erases nothing.
+    let mut w = Window::new(0);
+    let _job = usb::fake_job(&mut w.app.usb, 0, true);
+    w.close = true;
+    w.frame(vec![]);
+    assert!(w.closed);
+    // The work ended while the question was open: nothing left to ask, and the result stays on the screen.
+    let mut w = Window::new(0);
+    let (_, end) = backup::fake_job(&mut w.app.backup, false);
+    w.close = true;
+    assert!(w.texts().contains("Fechar o programa?"));
+    end();
+    assert!(!w.texts().contains("Fechar o programa?") && !w.closed);
 }
