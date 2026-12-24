@@ -251,9 +251,18 @@ impl Drop for Partial {
     }
 }
 
+/// `canonicalize` on Windows answers `\\?\C:\x`, which never matches a mount point like `C:\`.
+fn strip_verbatim(p: &str) -> String {
+    match p.strip_prefix(r"\\?\") {
+        Some(r) if r.starts_with(r"UNC\") => format!(r"\\{}", &r[4..]),
+        Some(r) if r.as_bytes().get(1) == Some(&b':') => r.into(),
+        _ => p.into(),
+    }
+}
+
 /// Free bytes on the disk holding `dir` (the mount point that is the longest prefix of it).
 pub(super) fn free_space(dir: &std::path::Path) -> Option<u64> {
-    let dir = dir.canonicalize().ok()?;
+    let dir = PathBuf::from(strip_verbatim(&dir.canonicalize().ok()?.to_string_lossy()));
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks.iter().filter(|d| dir.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space())
 }
@@ -814,4 +823,26 @@ fn download_does_not_freeze_the_job_state() {
     };
     stop.store(true, Relaxed);
     assert!(logged, "the worker kept the job locked");
+}
+
+#[test]
+fn verbatim_prefix_is_removed() {
+    for (from, to) in [
+        (r"\\?\C:\x", r"C:\x"),
+        (r"\\?\C:\", r"C:\"),
+        (r"\\?\UNC\srv\share\x", r"\\srv\share\x"),
+        (r"\\?\Volume{1a2b}\x", r"\\?\Volume{1a2b}\x"),
+        (r"\\?\é", r"\\?\é"),
+        (r"C:\x", r"C:\x"),
+        (r"\\srv\share", r"\\srv\share"),
+        ("/home/x", "/home/x"),
+    ] {
+        assert_eq!(strip_verbatim(from), to);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn free_space_of_the_temp_folder_is_known() {
+    assert!(free_space(&std::env::temp_dir()).is_some());
 }
