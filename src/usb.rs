@@ -62,7 +62,8 @@ pub struct UsbTab {
     listing: Option<Arc<Mutex<Option<Vec<Usb>>>>>,
     usb: Option<Usb>,
     gpt: bool,
-    job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant, bool)>,
+    /// Shared state, stop flag, start time, download only, and the system chosen when it started.
+    job: Option<(Arc<Mutex<Job>>, Arc<AtomicBool>, Instant, bool, Source)>,
     confirm: bool,
     agree: bool,
 }
@@ -514,7 +515,7 @@ impl UsbTab {
             jj.finished = true;
             c.request_repaint();
         });
-        self.job = Some((job, stop, Instant::now(), download_only));
+        self.job = Some((job, stop, Instant::now(), download_only, source));
     }
 
     fn refresh(&mut self) {
@@ -522,6 +523,25 @@ impl UsbTab {
         let s = slot.clone();
         std::thread::spawn(move || *lk(&s) = Some(list_usbs()));
         self.listing = Some(slot);
+    }
+
+    /// Takes the ISO of the finished job, but only while the system it was started for is still the chosen one.
+    fn adopt_iso(&mut self) {
+        if let Some((j, .., source)) = &self.job {
+            let j = lk(j);
+            if j.finished && j.error.is_none() && self.iso.is_none() && *source == self.source {
+                self.iso = j.iso.clone();
+            }
+        }
+    }
+
+    /// What `start` will write: the ISO file, or the system still to be downloaded.
+    fn image_name(&self) -> Option<String> {
+        match (&self.iso, self.source) {
+            (Some(iso), _) => Some(iso.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            (None, Source::Linux(i)) => Some(format!("{} (ainda será baixado)", DISTROS[i].name)),
+            _ => None,
+        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -540,12 +560,7 @@ impl UsbTab {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         let busy = self.job.as_ref().is_some_and(|(j, ..)| !lk(j).finished);
-        if let Some((j, ..)) = &self.job {
-            let j = lk(j);
-            if j.finished && j.error.is_none() && self.iso.is_none() {
-                self.iso = j.iso.clone();
-            }
-        }
+        self.adopt_iso();
 
         let ready = self.iso.is_some() || matches!(self.source, Source::Linux(_));
         let mut create = false;
@@ -725,7 +740,7 @@ impl UsbTab {
     /// Stepper, progress bar and log of the running (or last) job.
     fn progress(&mut self, ui: &mut egui::Ui) {
         let p = tema::c();
-        let Some((job, _, t0, download_only)) = &self.job else { return };
+        let Some((job, _, t0, download_only, _)) = &self.job else { return };
         let j = lk(job);
         tema::card(true).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -766,7 +781,7 @@ impl UsbTab {
     /// Explicit "this erases everything" confirmation.
     fn confirm_modal(&mut self, ui: &mut egui::Ui) {
         let p = tema::c();
-        let Some(u) = self.usb.clone() else {
+        let (Some(u), Some(image)) = (self.usb.clone(), self.image_name()) else {
             self.confirm = false;
             return;
         };
@@ -781,6 +796,8 @@ impl UsbTab {
             ui.add_space(10.0);
             let letter = if u.letters.is_empty() { String::new() } else { format!(" ({})", u.letters) };
             ui.add(egui::Label::new(RichText::new(format!("Todos os arquivos de \"{}\"{letter}, {}, serão apagados para sempre e não poderão ser recuperados.", u.name, gb(u.size as u64)))).wrap());
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new(format!("Será gravado: {image}")).family(tema::semi())).wrap());
             ui.add_space(12.0);
             ui.checkbox(&mut self.agree, "Entendo que todos os dados deste pendrive serão apagados");
             ui.add_space(16.0);
@@ -823,6 +840,61 @@ fn download_does_not_freeze_the_job_state() {
     };
     stop.store(true, Relaxed);
     assert!(logged, "the worker kept the job locked");
+}
+
+#[cfg(test)]
+fn tab_after_job(source: Source, iso: &str, error: Option<&str>) -> UsbTab {
+    let job = Job { finished: true, iso: Some(iso.into()), error: error.map(String::from), ..Default::default() };
+    UsbTab { source, job: Some((Arc::new(Mutex::new(job)), Arc::default(), Instant::now(), true, source)), ..Default::default() }
+}
+
+/// Regression: after downloading Ubuntu, choosing Debian or Windows still wrote the Ubuntu ISO.
+#[test]
+fn iso_is_only_adopted_by_the_system_it_was_downloaded_for() {
+    let ubuntu = Some(PathBuf::from("ubuntu.iso"));
+    let mut t = tab_after_job(Source::Linux(0), "ubuntu.iso", None);
+    t.adopt_iso();
+    assert_eq!(t.iso, ubuntu);
+    // What clicking on another system does, then the next frame.
+    for (source, want) in [(Source::Linux(2), None), (Source::Windows11, None), (Source::File, None), (Source::Linux(0), ubuntu)] {
+        (t.source, t.iso) = (source, None);
+        t.adopt_iso();
+        assert_eq!(t.iso, want);
+    }
+}
+
+/// Draws the real screen with the confirmation open and returns every text on it.
+#[cfg(test)]
+fn confirm_texts(t: &mut UsbTab) -> String {
+    let usb = Usb { n: 1, name: "Kingston".into(), size: 8 << 30, letters: "E:".into(), labels: String::new() };
+    (t.usbs, t.usb, t.confirm) = (Some(vec![usb.clone()]), Some(usb), true);
+    let ctx = egui::Context::default();
+    tema::apply(&ctx);
+    let mut out = String::new();
+    // The modal measures itself on the first frame and only paints on the next ones.
+    for _ in 0..3 {
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| t.ui(ui));
+        frame.textures_delta.clear();
+        out = frame.shapes.iter().filter_map(|s| if let egui::Shape::Text(x) = &s.shape { Some(x.galley.text().to_string() + "\n") } else { None }).collect();
+    }
+    out
+}
+
+#[test]
+fn confirmation_names_the_image_to_be_written() {
+    let mut t = tab_after_job(Source::Linux(0), "/x/ubuntu-26.04-desktop-amd64.iso", None);
+    assert!(confirm_texts(&mut t).contains("Será gravado: ubuntu-26.04-desktop-amd64.iso"));
+    // Same finished job, but now Debian is chosen and still has to be downloaded.
+    (t.source, t.iso) = (Source::Linux(2), None);
+    let texts = confirm_texts(&mut t);
+    assert!(texts.contains("Será gravado: Debian") && !texts.contains("ubuntu-26.04"), "{texts}");
+}
+
+#[test]
+fn iso_of_a_failed_job_is_never_adopted() {
+    let mut t = tab_after_job(Source::Linux(0), "ubuntu.iso", Some("Cancelado."));
+    t.adopt_iso();
+    assert_eq!(t.iso, None);
 }
 
 #[test]
