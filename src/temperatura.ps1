@@ -3,6 +3,11 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $inv = [Globalization.CultureInfo]::InvariantCulture
 
+# The program that started this one ($DonoId comes from teste.rs). Closed in the middle of a test, it can't stop this script,
+# and writing to nobody gives no error here. The open handle keeps the id from being reused.
+try { $dono = [Diagnostics.Process]::GetProcessById($DonoId) } catch { exit }
+if (-not $dono.Handle) { exit }
+
 # Source 1: the temperature reader downloaded by the program (LibreHardwareMonitor library).
 $lhm = $null
 $dll = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores\LibreHardwareMonitorLib.dll'
@@ -60,10 +65,10 @@ function FromAcpi {
     $null
 }
 
-while ($true) {
+do {
     $r = FromLhm
     if (-not $r) { $r = FromWmiApp }
     if (-not $r) { $r = FromAcpi }
     if ($r) { [Console]::Out.WriteLine(([double]$r[0]).ToString('0.0', $inv) + '|' + $r[1]) } else { [Console]::Out.WriteLine('x') }
-    Start-Sleep -Milliseconds 900
-}
+} while (-not $dono.WaitForExit(900))
+if ($lhm) { $lhm.Close() }

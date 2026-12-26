@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 const SINGLE_SECS: u64 = 8;
 const LIMIT_C: f32 = 100.0; // stop early above this
+/// The reader answers every second; a slow round of the sensors may take a few more.
+#[cfg(any(windows, test))]
+const STALE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -77,10 +80,65 @@ fn parse_reading_works() {
     assert_eq!(parse_reading("-273.1|zona"), None);
 }
 
+/// The last reading and when it came.
+#[cfg(any(windows, test))]
+type Latest = Arc<Mutex<Option<(Instant, f32, String)>>>;
+
+/// Keeps `latest` up to date with what the reader script prints, until it ends.
+#[cfg(any(windows, test))]
+fn follow_readings(out: impl std::io::Read, latest: &Latest) {
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+        *latest.lock().unwrap() = parse_reading(&line).map(|(t, src)| (Instant::now(), t, src));
+    }
+    *latest.lock().unwrap() = None;
+}
+
+/// The reading, while it still says how hot the processor is now.
+#[cfg(any(windows, test))]
+fn current(latest: &Latest, now: Instant) -> Option<(f32, String)> {
+    latest.lock().unwrap().clone().filter(|(at, ..)| now.saturating_duration_since(*at) <= STALE).map(|(_, t, src)| (t, src))
+}
+
+/// `temperatura.ps1` with its parameter.
+#[cfg(any(windows, test))]
+fn reader_script() -> String {
+    format!("$DonoId = {}\n{}", std::process::id(), include_str!("temperatura.ps1"))
+}
+
+/// Regression: with the reader dead or stuck, the last temperature stayed on the chart and hid the 100 °C limit.
+#[test]
+fn an_old_reading_is_not_the_current_temperature() {
+    let latest = Latest::default();
+    let t0 = Instant::now();
+    let after = |secs| current(&latest, t0 + Duration::from_secs(secs));
+    assert_eq!(after(0), None);
+    *latest.lock().unwrap() = Some((t0, 80.0, "sensor".into()));
+    assert_eq!(after(0), Some((80.0, "sensor".into())));
+    // A slow round of the sensors is normal.
+    assert_eq!(after(9), Some((80.0, "sensor".into())));
+    assert_eq!(after(11), None);
+    // The script answered, then died.
+    follow_readings(&b"98.0|sensor\r\n99.0|sensor\r\n"[..], &latest);
+    assert_eq!(current(&latest, Instant::now()), None);
+}
+
+/// Regression: closing the program in the middle of the test left the reader running for ever.
+#[test]
+fn reader_script_ends_with_the_program() {
+    let s = reader_script();
+    let mut rest = s.strip_prefix(&format!("$DonoId = {}\n", std::process::id())).expect("no process id");
+    // In this order: hold the program's process, read, wait on it every round, release the sensors.
+    for step in ["GetProcessById($DonoId)", "if (-not $dono.Handle) { exit }", "do {", "} while (-not $dono.WaitForExit(900))", "$lhm.Close()"] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
+    }
+    assert!(!s.contains("while ($true)"));
+}
+
 /// Reads the hottest temperature sensor the system exposes, in °C.
 struct Thermo {
     #[cfg(windows)]
-    latest: Arc<Mutex<Option<(f32, String)>>>,
+    latest: Latest,
     #[cfg(windows)]
     child: Option<std::process::Child>,
     #[cfg(not(windows))]
@@ -90,24 +148,19 @@ struct Thermo {
 impl Thermo {
     #[cfg(windows)]
     fn new() -> Self {
-        use std::io::BufRead;
         // One long-lived PowerShell prints "°C|source" (or "x") every second.
-        let latest = Arc::new(Mutex::new(None));
-        let child = super::ps_command(include_str!("temperatura.ps1")).stdout(std::process::Stdio::piped()).spawn().ok().map(|mut c| {
+        let latest = Latest::default();
+        let child = super::ps_command(&reader_script()).stdout(std::process::Stdio::piped()).spawn().ok().map(|mut c| {
             let out = c.stdout.take().unwrap();
             let l = latest.clone();
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                    *l.lock().unwrap() = parse_reading(&line);
-                }
-            });
+            std::thread::spawn(move || follow_readings(out, &l));
             c
         });
         Self { latest, child }
     }
     #[cfg(windows)]
     fn read(&mut self) -> Option<(f32, String)> {
-        self.latest.lock().unwrap().clone()
+        current(&self.latest, Instant::now())
     }
 
     #[cfg(not(windows))]
