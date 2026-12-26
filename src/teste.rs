@@ -12,6 +12,9 @@ const LIMIT_C: f32 = 100.0; // stop early above this
 #[cfg(any(windows, test))]
 const STALE: Duration = Duration::from_secs(10);
 
+/// How long the test waits for the first temperature: PowerShell and the sensors take a while to open.
+const OPENING: Duration = Duration::from_secs(20);
+
 #[derive(Clone, Copy)]
 struct Sample {
     t: f32,
@@ -23,6 +26,8 @@ struct Sample {
 struct Shared {
     /// What the test is doing, or was doing when it was canceled.
     phase: String,
+    /// When it started measuring, after the reader opened.
+    begin: Option<Instant>,
     samples: Vec<Sample>,
     rates: Vec<f64>, // multi-core work units per second, one per second
     single: Option<f64>,
@@ -70,39 +75,97 @@ fn work(stop: &AtomicBool, ops: &AtomicU64) {
     }
 }
 
-/// "54.5|sensor do processador" -> (54.5, source); "x" or nonsense -> None.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_reading(line: &str) -> Option<(f32, String)> {
-    let (t, src) = line.trim().split_once('|')?;
-    let t: f32 = t.parse().ok()?;
-    (t > 0.0 && t < 150.0).then(|| (t, src.to_string()))
-}
-
-#[test]
-fn parse_reading_works() {
-    assert_eq!(parse_reading("54.5|sensor do processador\r"), Some((54.5, "sensor do processador".into())));
-    assert_eq!(parse_reading("x"), None);
-    assert_eq!(parse_reading("-273.1|zona"), None);
-}
-
-/// The last reading and when it came.
+/// How hot the processor is and which sensor says so, among the ones LibreHardwareMonitor lists (exact names, v0.9.6).
+/// Never the biggest of them all: "CPU Core #1 Distance to TjMax" goes up when the processor cools down, and
+/// "Core (Tctl)" is up to 27 °C above the real one in some Ryzens.
 #[cfg(any(windows, test))]
-type Latest = Arc<Mutex<Option<(Instant, f32, String)>>>;
+fn cpu_temp(sensors: &[(String, Option<f32>)]) -> Option<(f32, &str)> {
+    // No driver reads as 0 in a Ryzen and as nothing in an Intel. Two processors: the hottest one.
+    let hottest = |wanted: &dyn Fn(&str) -> bool| {
+        sensors.iter().filter(|(n, _)| wanted(n)).filter_map(|(n, t)| Some((t.filter(|t| *t > 0.0 && *t < 150.0)?, n.as_str()))).reduce(|a, b| if b.0 > a.0 { b } else { a })
+    };
+    let core = hottest(&|n| n == "CPU Core" || ["CPU Core #", "P-Core #", "E-Core #"].iter().any(|p| n.strip_prefix(p).is_some_and(|i| i.parse::<u16>().is_ok())));
+    hottest(&|n| n == "CPU Package")
+        // "Core Max" keeps its last value when the cores stop answering.
+        .or_else(|| core.and_then(|_| hottest(&|n| n == "Core Max")))
+        .or(core)
+        .or_else(|| ["Core (Tctl/Tdie)", "Core (Tdie)", "CCDs Max (Tdie)", "CCD1 (Tdie)"].iter().find_map(|w| hottest(&|n| n == *w)))
+}
 
-/// Keeps `latest` up to date with what the reader script prints, until it ends.
+/// Regression: the biggest "temperature" of the processor was shown, whatever it was.
+#[test]
+fn cpu_temp_comes_from_the_right_sensor() {
+    let pick = |list: &[(&str, f32)]| {
+        let list: Vec<_> = list.iter().map(|(n, t)| (n.to_string(), (!t.is_nan()).then_some(*t))).collect();
+        cpu_temp(&list).map(|(t, n)| (t, n.to_string()))
+    };
+    let is = |t: f32, n: &str| Some((t, n.to_string()));
+    const NONE: f32 = f32::NAN;
+    // Intel, limit of 100 °C: it was 65 at rest and 65 in the stress.
+    let intel = |core: f32, package: f32| {
+        [("Core Max", core), ("Core Average", core), ("CPU Core #1", core - 2.0), ("CPU Core #2", core), ("CPU Package", package), ("CPU Core #1 Distance to TjMax", 102.0 - core), ("CPU Core #2 Distance to TjMax", 100.0 - core)]
+    };
+    assert_eq!(pick(&intel(35.0, 36.0)), is(36.0, "CPU Package"));
+    assert_eq!(pick(&intel(65.0, 66.0)), is(66.0, "CPU Package"));
+    assert_eq!(pick(&intel(35.0, NONE)), is(35.0, "Core Max"));
+    assert_eq!(pick(&[("CPU Core #1", 40.0), ("CPU Core #2", 44.0), ("CPU Core #1 Distance to TjMax", 60.0)]), is(44.0, "CPU Core #2"));
+    assert_eq!(pick(&[("P-Core #1", 50.0), ("E-Core #12", 52.0), ("P-Core #1 Distance to TjMax", 55.0)]), is(52.0, "E-Core #12"));
+    assert_eq!(pick(&[("CPU Core", 41.0)]), is(41.0, "CPU Core"));
+    // The cores stopped answering: "Core Max" is an old value.
+    assert_eq!(pick(&[("Core Max", 80.0), ("CPU Core #1", NONE), ("CPU Package", NONE)]), None);
+    // AMD. The 1700X also has the fan control one, 20 °C above.
+    assert_eq!(pick(&[("Core (Tctl/Tdie)", 55.5), ("CCD1 (Tdie)", 60.0), ("GFX", 70.0), ("SoC", 71.0), ("Package", 72.0)]), is(55.5, "Core (Tctl/Tdie)"));
+    assert_eq!(pick(&[("Core (Tctl)", 100.0), ("Core (Tdie)", 80.0)]), is(80.0, "Core (Tdie)"));
+    assert_eq!(pick(&[("Core (Tctl/Tdie)", 0.0), ("CCD1 (Tdie)", 50.0), ("CCDs Average (Tdie)", 49.0), ("CCDs Max (Tdie)", 52.0)]), is(52.0, "CCDs Max (Tdie)"));
+    assert_eq!(pick(&[("CCD1 (Tdie)", 50.0)]), is(50.0, "CCD1 (Tdie)"));
+    // No driver, or nothing that is the processor's temperature.
+    for list in [&[][..], &[("Core (Tctl/Tdie)", 0.0)], &[("Core (Tctl)", 0.0), ("Core (Tdie)", -20.0)], &[("CPU Package", NONE), ("CPU Core #1", NONE)], &[("CPU Package", 200.0)], &[("Core (Tctl)", 60.0), ("Core Average", 50.0), ("IOD Hotspot", 55.0), ("L3 (CCD1)", 45.0)]] {
+        assert_eq!(pick(list), None, "{list:?}");
+    }
+    // Two processors.
+    assert_eq!(pick(&[("CPU Package", 50.0), ("CPU Package", 60.0)]), is(60.0, "CPU Package"));
+}
+
+/// What the reader script has said so far.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Reader {
+    /// The last temperature, when it came and its source.
+    now: Option<(Instant, f32, String)>,
+    /// How many times it went through the sensors.
+    rounds: u32,
+    ended: bool,
+}
+
+#[cfg(any(windows, test))]
+type Latest = Arc<Mutex<Reader>>;
+
+/// Keeps `latest` up to date with what the reader script prints, until it ends. A round is a "t|name|°C" line for each
+/// sensor of the processor (no number: no reading) and a "." at the end.
 #[cfg(any(windows, test))]
 fn follow_readings(out: impl std::io::Read, latest: &Latest) {
     use std::io::BufRead;
+    let mut round = vec![];
     for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-        *latest.lock().unwrap() = parse_reading(&line).map(|(t, src)| (Instant::now(), t, src));
+        let line = line.trim();
+        if line == "." {
+            let mut l = latest.lock().unwrap();
+            l.now = cpu_temp(&round).map(|(t, name)| (Instant::now(), t, format!("sensor do processador ({name})")));
+            l.rounds += 1;
+            round.clear();
+        } else if let Some((name, t)) = line.strip_prefix("t|").and_then(|l| l.rsplit_once('|')) {
+            round.push((name.to_string(), t.parse().ok()));
+        }
     }
-    *latest.lock().unwrap() = None;
+    let mut l = latest.lock().unwrap();
+    l.now = None;
+    l.ended = true;
 }
 
 /// The reading, while it still says how hot the processor is now.
 #[cfg(any(windows, test))]
 fn current(latest: &Latest, now: Instant) -> Option<(f32, String)> {
-    latest.lock().unwrap().clone().filter(|(at, ..)| now.saturating_duration_since(*at) <= STALE).map(|(_, t, src)| (t, src))
+    latest.lock().unwrap().now.clone().filter(|(at, ..)| now.saturating_duration_since(*at) <= STALE).map(|(_, t, src)| (t, src))
 }
 
 /// `temperatura.ps1` with its parameter.
@@ -118,14 +181,36 @@ fn an_old_reading_is_not_the_current_temperature() {
     let t0 = Instant::now();
     let after = |secs| current(&latest, t0 + Duration::from_secs(secs));
     assert_eq!(after(0), None);
-    *latest.lock().unwrap() = Some((t0, 80.0, "sensor".into()));
+    latest.lock().unwrap().now = Some((t0, 80.0, "sensor".into()));
     assert_eq!(after(0), Some((80.0, "sensor".into())));
     // A slow round of the sensors is normal.
     assert_eq!(after(9), Some((80.0, "sensor".into())));
     assert_eq!(after(11), None);
     // The script answered, then died.
-    follow_readings(&b"98.0|sensor\r\n99.0|sensor\r\n"[..], &latest);
+    follow_readings(&b"t|CPU Package|98.0\r\n.\r\n"[..], &latest);
     assert_eq!(current(&latest, Instant::now()), None);
+    assert!(latest.lock().unwrap().ended);
+}
+
+/// Each round stands alone, and only counts when it is whole.
+#[test]
+fn readings_come_in_rounds() {
+    /// Shows what was known before each piece of the output.
+    struct Script<'a>(std::vec::IntoIter<&'a str>, &'a Latest, Vec<(u32, Option<(f32, String)>)>);
+    impl std::io::Read for &mut Script<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rounds = self.1.lock().unwrap().rounds;
+            self.2.push((rounds, current(self.1, Instant::now())));
+            let piece = self.0.next().unwrap_or("");
+            buf[..piece.len()].copy_from_slice(piece.as_bytes());
+            Ok(piece.len())
+        }
+    }
+    let latest = Latest::default();
+    let mut script = Script(vec!["t|CPU Core #1|40.0\r\nt|CPU Package|", "41.5\r\n", ".\r\n", "t|CPU Package|\r\n.\r\n"].into_iter(), &latest, vec![]);
+    follow_readings(&mut script, &latest);
+    let read = Some((41.5, "sensor do processador (CPU Package)".to_string()));
+    assert_eq!(script.2, [(0, None), (0, None), (0, None), (1, read), (2, None)]);
 }
 
 /// Regression: closing the program in the middle of the test left the reader running for ever.
@@ -140,7 +225,7 @@ fn reader_script_ends_with_the_program() {
     assert!(!s.contains("while ($true)"));
 }
 
-/// Reads the hottest temperature sensor the system exposes, in °C.
+/// Reads the temperature of the processor, in °C.
 struct Thermo {
     #[cfg(windows)]
     latest: Latest,
@@ -153,7 +238,7 @@ struct Thermo {
 impl Thermo {
     #[cfg(windows)]
     fn new() -> Self {
-        // One long-lived PowerShell prints "°C|source" (or "x") every second.
+        // One long-lived PowerShell goes through the sensors every second.
         let latest = Latest::default();
         let child = super::ps_command(&reader_script()).stdout(std::process::Stdio::piped()).spawn().ok().map(|mut c| {
             let out = c.stdout.take().unwrap();
@@ -161,7 +246,14 @@ impl Thermo {
             std::thread::spawn(move || follow_readings(out, &l));
             c
         });
+        latest.lock().unwrap().ended = child.is_none();
         Self { latest, child }
+    }
+    /// It has a temperature, or it won't have one: twice around the sensors without it.
+    #[cfg(windows)]
+    fn ready(&self) -> bool {
+        let l = self.latest.lock().unwrap();
+        l.now.is_some() || l.ended || l.rounds >= 2
     }
     #[cfg(windows)]
     fn read(&mut self) -> Option<(f32, String)> {
@@ -171,6 +263,10 @@ impl Thermo {
     #[cfg(not(windows))]
     fn new() -> Self {
         Self { comps: sysinfo::Components::new_with_refreshed_list().ok() }
+    }
+    #[cfg(not(windows))]
+    fn ready(&self) -> bool {
+        true
     }
     #[cfg(not(windows))]
     fn read(&mut self) -> Option<(f32, String)> {
@@ -190,13 +286,37 @@ impl Drop for Thermo {
     }
 }
 
+/// Waits until `ready`, "Parar" or the time limit.
+fn wait_reader(stop: &AtomicBool, limit: Duration, ready: impl Fn() -> bool) {
+    let t0 = Instant::now();
+    while !ready() && !stop.load(Relaxed) && t0.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Regression: the 3 seconds at rest were over before PowerShell had opened, and there was no temperature at rest.
+#[test]
+fn the_rest_waits_for_the_first_reading() {
+    let waited = |stop: bool, limit: u64, ready_after: u64| {
+        let t0 = Instant::now();
+        wait_reader(&AtomicBool::new(stop), Duration::from_millis(limit), || t0.elapsed() >= Duration::from_millis(ready_after));
+        t0.elapsed().as_millis()
+    };
+    assert!(waited(false, 60_000, 300) >= 300);
+    assert!(waited(false, 300, 60_000) < 5_000);
+    assert!(waited(true, 60_000, 60_000) < 5_000);
+}
+
 fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
     let set = |f: &dyn Fn(&mut Shared)| {
         f(&mut sh.lock().unwrap());
         ctx.request_repaint();
     };
-    let t0 = Instant::now();
     let mut thermo = Thermo::new();
+    set(&|s| s.phase = "Abrindo o leitor de temperatura...".into());
+    wait_reader(&stop, OPENING, || thermo.ready());
+    let t0 = Instant::now();
+    set(&|s| s.begin = Some(t0));
     let mut sys = sysinfo::System::new().ok();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
@@ -486,7 +606,7 @@ impl Teste {
                     ui.label(egui::RichText::new(if sh.canceled { "Cancelado" } else { &sh.phase }).family(tema::bold()));
                     let total = 3 + SINGLE_SECS + self.minutes * 60 + 5;
                     let el = if self.running {
-                        self.started.unwrap().elapsed().as_secs().min(total)
+                        sh.begin.map_or(0, |b| b.elapsed().as_secs()).min(total)
                     } else if sh.canceled {
                         cur.map_or(0, |s| s.t as u64).min(total) // where it stopped
                     } else {
@@ -522,12 +642,12 @@ impl Teste {
                 });
                 ui.add_space(8.0);
                 chart(ui, &sh.samples);
-                if sh.samples.len() > 3 && sh.samples.iter().all(|s| s.temp.is_none()) {
+                if !sh.samples.is_empty() && !seen(&sh.samples) {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         tema::inline(ui, "triangle-warning", tema::c().warning);
                         ui.label(
-                            egui::RichText::new("O Windows não informa a temperatura do processador sem um leitor de sensores. O desempenho é medido mesmo assim.")
+                            egui::RichText::new("Sem leitura da temperatura do processador: a parada automática a 100 °C está sem efeito. O desempenho é medido mesmo assim.")
                                 .color(tema::c().warning),
                         );
                     });
@@ -787,4 +907,30 @@ fn a_stress_that_ended_unseen_is_told() {
 fn tile_verdict(s: Shared) -> Option<&'static str> {
     let texts = screen(s);
     ["Boa", "Normal", "Atenção", "Ruim"].into_iter().find(|v| texts.lines().any(|l| l == *v))
+}
+
+/// Regression: a thermal zone of the board (often a fixed number), the board's own sensors and the biggest value of
+/// them all passed for the processor's temperature. The script only lists the processor's sensors.
+#[test]
+fn reader_only_lists_the_processors_sensors() {
+    let s = include_str!("temperatura.ps1");
+    for no in ["Acpi", "ThermalZone", "IsMotherboardEnabled", "-Maximum"] {
+        assert!(!s.contains(no), "{no}");
+    }
+}
+
+/// Regression: the notice and the "Instalar leitor" button only came when not a single sample had a temperature.
+#[test]
+fn without_a_reading_the_tab_says_so() {
+    let warned = |temps: &[Option<f32>]| {
+        let texts = screen(Shared { samples: temps.iter().map(|t| Sample { t: 1.0, temp: *t, cpu: 0.0 }).collect(), ..Default::default() });
+        let warned = texts.contains("Sem leitura da temperatura do processador");
+        assert_eq!(warned, texts.contains("a parada automática a 100 °C está sem efeito"), "{texts}");
+        warned
+    };
+    assert!(!warned(&[]), "the reader is still opening");
+    assert!(warned(&[None]));
+    assert!(warned(&[Some(50.0), None, None, None]));
+    assert!(!warned(&[Some(50.0), None, None]), "up to two late ones are normal");
+    assert!(!warned(&[None, Some(50.0)]));
 }
