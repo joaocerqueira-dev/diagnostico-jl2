@@ -13,7 +13,7 @@ if (-not $dono.Handle) { exit }
 
 # Source 1: the temperature reader downloaded by the program (LibreHardwareMonitor library).
 $lhm = $null
-$dll = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores\LibreHardwareMonitorLib.dll'
+$dll = Join-Path $env:ProgramFiles 'FichaTecnica\sensores\LibreHardwareMonitorLib.dll'
 if (Test-Path $dll) {
     try {
         # The app's .config accepts other versions of its dependencies; PowerShell has no such file, so find them by name.

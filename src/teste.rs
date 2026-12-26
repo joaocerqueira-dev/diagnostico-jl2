@@ -944,6 +944,18 @@ fn installer_checks_before_it_runs() {
     }
 }
 
+/// Regression: what the program loads as administrator was in a folder where any program of the person could write.
+#[test]
+fn the_library_is_where_only_administrators_write() {
+    let (reader, installer) = (include_str!("temperatura.ps1"), include_str!("instalar_sensor.ps1"));
+    assert!(reader.contains("$dll = Join-Path $env:ProgramFiles 'FichaTecnica\\sensores\\LibreHardwareMonitorLib.dll'"));
+    assert!(installer.contains("$dest = Join-Path $env:ProgramFiles 'FichaTecnica\\sensores'"));
+    for line in reader.lines().chain(installer.lines()).filter(|l| ["LOCALAPPDATA", "APPDATA", "TEMP", "TMP"].iter().any(|v| l.to_uppercase().contains(&format!("$ENV:{v}")))) {
+        // Only to throw the old folder away.
+        assert!(line.contains("[IO.Directory]::Delete("), "{line}");
+    }
+}
+
 /// Windows doesn't start a command line with more than 32,767 characters.
 #[test]
 fn scripts_fit_in_the_command_line() {

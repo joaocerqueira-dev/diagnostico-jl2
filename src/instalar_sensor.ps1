@@ -38,7 +38,7 @@ try {
     }
 
     # Never mix the files of two versions: the old folder goes away whole, or stays whole when one of its files is in use.
-    $dest = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores'
+    $dest = Join-Path $env:ProgramFiles 'FichaTecnica\sensores'
     $velho = "$dest.velho"
     try {
         if (Test-Path $velho) { Remove-Item -Recurse -Force $velho }
@@ -55,6 +55,8 @@ try {
         throw $erro
     }
     Remove-Item -Recurse -Force $velho -ErrorAction SilentlyContinue
+    # Where it used to be: any program of the person could change it. This way of deleting doesn't follow links.
+    try { [IO.Directory]::Delete((Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores'), $true) } catch { }
 
     $reiniciar = ''
     if ($setup) {
