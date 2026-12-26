@@ -648,20 +648,21 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         let (o, p) = (ops.clone(), phase_stop.clone());
         std::thread::spawn(move || work(&p, &o))
     };
-    let start = Instant::now();
+    let mut speed = Speed { ops: 0, at: Instant::now() };
+    let mut singles = vec![];
     for _ in 0..SINGLE_SECS {
         if stop.load(Relaxed) {
             break;
         }
         sample(&sh);
+        singles.push(speed.next(ops.load(Relaxed), Instant::now()));
     }
     phase_stop.store(true, Relaxed);
     let _ = h.join();
     if stop.load(Relaxed) {
         return give_up();
     }
-    let single = ops.load(Relaxed) as f64 / start.elapsed().as_secs_f64();
-    set(&|s| s.single = Some(single));
+    set(&|s| s.single = pace(&singles));
 
     // Phase 2: every core for the chosen time.
     let ops = Arc::new(AtomicU64::new(0));
@@ -681,7 +682,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
             canceled = true;
             break;
         }
-        set(&|s| s.phase = format!("Estressando todos os {threads} núcleos..."));
+        set(&|s| s.phase = format!("Estressando todos os núcleos ({threads} threads)..."));
         let temp = sample(&sh);
         let rate = speed.next(ops.load(Relaxed), Instant::now());
         set(&|s| s.rates.push(rate));
@@ -694,7 +695,6 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     for h in hs {
         let _ = h.join();
     }
-    let multi = ops.load(Relaxed) as f64 / start.elapsed().as_secs_f64();
     set(&|s| s.stress_end = s.samples.len());
     if canceled {
         return give_up();
@@ -708,7 +708,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         sample(&sh);
     }
     set(&|s| {
-        s.multi = Some(multi);
+        s.multi = pace(&s.rates);
         s.note = note.clone();
         s.finished = true;
         s.phase = "Concluído".into();
@@ -731,13 +731,40 @@ fn median(rates: &[f64]) -> f64 {
     if r.len() % 2 == 1 { r[r.len() / 2] } else { (r[r.len() / 2 - 1] + r[r.len() / 2]) / 2.0 }
 }
 
+/// The score: seconds 2 to 11, before the processor gets hot. The same whatever the duration, and whether it fell later or not.
+fn pace(rates: &[f64]) -> Option<f64> {
+    match rates {
+        [_, rest @ ..] if !rest.is_empty() => Some(median(&rest[..rest.len().min(10)])),
+        _ => rates.first().copied(), // stopped by the limit in the first second
+    }
+}
+
+/// Regression: the score was the average of the whole test, so 10 minutes gave less than 1.
+#[test]
+fn score_doesnt_depend_on_the_duration() {
+    for minutes in [1, 3, 10] {
+        let mut r: Vec<f64> = (0..minutes * 60).map(|i| if i < 28 { 100.0 } else { 80.0 }).collect();
+        (r[0], r[5]) = (20.0, 60.0);
+        assert_eq!(pace(&r), Some(100.0), "{minutes} min");
+        let s = Shared { multi: pace(&r), rates: r, single: Some(12.5), ..after_stress(false) };
+        let row = |k: &str| results(&s).into_iter().find(|i| i.k == k).unwrap_or_else(|| panic!("no {k}")).v;
+        assert_eq!(row("Pontuação todos os núcleos"), "1000 pontos");
+        assert_eq!(row("Desempenho sustentado"), "800 pontos (80% do início)");
+        assert_eq!(row("Todos os núcleos juntos"), "rendem como 8,0 núcleos");
+    }
+    // One core: 8 seconds, without the first.
+    assert_eq!(pace(&[10.0, 50.0, 50.0, 51.0, 20.0, 50.0, 49.0, 50.0]), Some(50.0));
+    // Stopped early by the limit.
+    assert_eq!((pace(&[70.0]), pace(&[70.0, 90.0]), pace(&[])), (Some(70.0), Some(90.0), None));
+}
+
 /// How much the speed fell, in %: seconds 2 to 11 against the last 10, whatever the duration.
 /// ponytail: a turbo that lasts less than ~10 s ends inside the first window and isn't seen.
 fn throttle_pct(rates: &[f64]) -> Option<f64> {
     if rates.len() < 30 {
         return None;
     }
-    let (a, b) = (median(&rates[1..11]), median(&rates[rates.len() - 10..]));
+    let (a, b) = (pace(rates)?, median(&rates[rates.len() - 10..]));
     (a > 0.0).then(|| (1.0 - b / a) * 100.0)
 }
 
@@ -835,6 +862,13 @@ fn results(s: &Shared) -> Vec<Item> {
     }
     if let Some(m) = s.multi.filter(|_| !s.canceled) {
         i.push(kv("Pontuação todos os núcleos", format!("{:.0} pontos", m * 10.0)));
+        if let Some(p) = throttle_pct(&s.rates) {
+            let kept = 100.0 - p;
+            i.push(kv("Desempenho sustentado", format!("{:.0} pontos ({kept:.0}% do início)", m * 10.0 * kept / 100.0)));
+        }
+        if let Some(one) = s.single.filter(|one| *one > 0.0) {
+            i.push(kv("Todos os núcleos juntos", format!("rendem como {:.1} núcleos", m / one).replace('.', ",")));
+        }
     }
     if let Some(t) = s.idle_temp {
         i.push(kv("Temperatura em repouso", format!("{t:.0} °C")));
@@ -1191,7 +1225,7 @@ fn canceling_is_quick_and_gives_no_result() {
 #[cfg(test)]
 fn after_stress(canceled: bool) -> Shared {
     Shared {
-        phase: if canceled { "Estressando todos os 4 núcleos..." } else { "Concluído" }.into(),
+        phase: if canceled { "Estressando todos os núcleos (4 threads)..." } else { "Concluído" }.into(),
         samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: 100.0 }).collect(),
         rates: vec![100.0; 30],
         single: Some(50.0),
@@ -1208,7 +1242,7 @@ fn after_stress(canceled: bool) -> Shared {
 #[test]
 fn only_a_finished_test_has_score_and_verdict() {
     let keys = |s: &Shared| results(s).into_iter().map(|i| i.k).collect::<Vec<_>>();
-    let measured = ["Pontuação 1 núcleo", "Pontuação todos os núcleos", "Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Situação", "Estabilidade do desempenho"];
+    let measured = ["Pontuação 1 núcleo", "Pontuação todos os núcleos", "Desempenho sustentado", "Todos os núcleos juntos", "Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Situação", "Estabilidade do desempenho"];
     let done = after_stress(false);
     assert_eq!(keys(&done), measured);
     assert_eq!(score(&done), ("1000".into(), "pontos · todos os núcleos"));
@@ -1302,6 +1336,9 @@ fn reader_only_lists_the_processors_sensors() {
     for no in ["IsMotherboardEnabled", "-Maximum"] {
         assert!(!s.contains(no), "{no}");
     }
+    // What `follow_readings` understands.
+    assert!(s.contains("$mark = if ([string]$type -eq 'Temperature') { 't' } elseif ([string]$type -eq 'Power') { 'p' } else { return }"));
+    assert!(s.contains("WriteLine(\"$mark|$name|$v\")") && s.contains("Show $s.SensorType $s.Name $s.Value") && s.contains("Show $_.SensorType $_.Name $_.Value"));
     // The zones have their own mark, for the diagnosis.
     assert!(s.lines().filter(|l| l.contains("Acpi")).all(|l| l.contains("WriteLine(\"z|")));
     // The library only loads with its dependencies found by name.
