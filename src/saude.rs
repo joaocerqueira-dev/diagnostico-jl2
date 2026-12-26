@@ -70,6 +70,7 @@ fn analyse() -> Report {
 pub struct Saude {
     report: Option<Report>,
     rx: Option<Receiver<Report>>,
+    pub(super) speed: super::velocidade::Velocidade,
 }
 
 impl Saude {
@@ -83,7 +84,7 @@ impl Saude {
         let mut start = false;
         tema::page_header(ui, "Saúde do disco", "Setores defeituosos, erros, desgaste e integridade de cada SSD/HD", |ui| {
             let (ic, label) = if self.report.is_some() { ("rotate-right", "Analisar novamente") } else { ("play", "Iniciar análise") };
-            start = ui.add_enabled(!running, tema::primary(ic, label)).clicked();
+            start = ui.add_enabled(!running && !self.speed.running(), tema::primary(ic, label)).clicked();
         });
         if start {
             let (tx, rx) = channel();
@@ -118,6 +119,10 @@ impl Saude {
                     }
                 });
             });
+            if !running {
+                ui.add_space(16.0);
+                egui::ScrollArea::vertical().id_salt("velocidade").show(ui, |ui| self.speed.ui(ui, &[]));
+            }
             return;
         }
         let Some(r) = &self.report else { return };
@@ -141,6 +146,7 @@ impl Saude {
             ui.add_space(14.0);
         }
         egui::ScrollArea::vertical().id_salt("saude").show(ui, |ui| {
+            self.speed.ui(ui, &r.s);
             let cols = if ui.available_width() > 820.0 { 2 } else { 1 };
             ui.columns(cols, |c| {
                 for (n, sec) in r.s.iter().enumerate() {

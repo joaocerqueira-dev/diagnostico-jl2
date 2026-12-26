@@ -1182,6 +1182,11 @@ impl Teste {
         self.install_rx = None;
     }
 
+    /// The processor is under load, whatever tab is open.
+    pub fn running(&self) -> bool {
+        self.running && !self.shared.lock().unwrap().finished
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.take_installation();
         let sh = self.shared.lock().unwrap().clone();

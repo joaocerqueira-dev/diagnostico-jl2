@@ -16,6 +16,7 @@ mod teste;
 mod usb;
 mod backup;
 mod etiqueta;
+mod velocidade;
 
 #[derive(Deserialize, Clone)]
 struct Item {
@@ -297,6 +298,8 @@ impl eframe::App for App {
         self.backup.usb_writing = self.usb.writing();
         let working = self.usb.writing() || self.backup.running();
         WORKING.store(working, Relaxed);
+        self.saude.speed.poll();
+        self.saude.speed.blocked = working || self.teste.running();
         if !working {
             match self.closing {
                 Closing::Waiting(_) => {
@@ -400,6 +403,11 @@ impl eframe::App for App {
                         usb::open_url(WMF_URL);
                     }
                 });
+            }
+            // The other jobs would fight the speed test for the disk and the processor, and spoil its numbers.
+            if self.saude.speed.running() && (2..=5).contains(&self.tab) {
+                notice(ui, "Há um teste de velocidade do disco em andamento. Espere terminar, ou pare o teste na aba Saúde do disco.");
+                ui.disable();
             }
             match self.tab {
                 1 => return self.saude.ui(ui),
@@ -896,4 +904,35 @@ fn closing_without_work_is_immediate() {
     assert!(w.texts().contains("Fechar o programa?"));
     end();
     assert!(!w.texts().contains("Fechar o programa?") && !w.closed);
+}
+
+/// The speed test, the processor test, the backup and the drive never run at the same time.
+#[test]
+fn speed_test_runs_alone() {
+    let mut w = Window::new(1);
+    w.app.saude.speed = velocidade::Velocidade::fake(&["C:\\"]);
+    assert!(!w.texts().contains("Espere o backup"));
+    let (_, end) = backup::fake_job(&mut w.app.backup, false);
+    assert!(w.texts().contains("Espere o backup"));
+    end();
+    assert!(!w.texts().contains("Espere o backup"));
+
+    let end = w.app.saude.speed.fake_job();
+    for (tab, button) in [(2, "Iniciar teste"), (5, "Iniciar backup")] {
+        w.app.tab = tab;
+        assert!(w.texts().contains("Há um teste de velocidade do disco em andamento"), "tab {tab}");
+        w.click(button);
+        assert!(!w.app.teste.running() && !w.app.backup.running(), "tab {tab}");
+    }
+    // It ended with another tab open.
+    end();
+    w.app.tab = 2;
+    assert!(!w.texts().contains("Há um teste de velocidade"));
+    // Now the other way around.
+    w.click("Iniciar teste");
+    assert!(w.app.teste.running());
+    w.app.tab = 1;
+    assert!(w.texts().contains("Espere o backup"));
+    w.app.tab = 2;
+    w.click("Parar");
 }

@@ -28,6 +28,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - Desgaste e vida útil do SSD, temperatura e horas ligado.
 - Verificação do sistema de arquivos de cada unidade.
 - Cada disco recebe um veredito: **Boa**, **Atenção** ou **Ruim**.
+- Teste de velocidade de leitura e escrita da unidade escolhida, com um arquivo temporário de 1 GiB apagado no fim.
 
 ### Desempenho
 - Teste de estresse do processador de 1, 3 ou 10 minutos, com uma pontuação para 1 núcleo e outra para todos os núcleos.

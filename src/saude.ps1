@@ -154,6 +154,7 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
                 KV 'Desligamentos inesperados' ('{0:N0}' -f $quedas)
             }
             KV 'Capacidade' (GB $dd.Size)
+            KV 'Unidades' (($dd | Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition | Get-CimAssociatedInstance -ResultClassName Win32_LogicalDisk).DeviceID -join ' ')
             KV 'Estado no Windows' $estadoPt
         )
     } catch {
