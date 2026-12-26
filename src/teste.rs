@@ -40,6 +40,9 @@ struct Shared {
     stress_end: usize,
     note: String,
     source: String,
+    /// Why there is no temperature now; empty if there is.
+    why: String,
+    diagnosis: String,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -141,28 +144,56 @@ struct Reader {
     lib: Option<Result<String, String>>,
     /// Version of the installed driver; empty if there is none.
     pawnio: String,
+    /// Windows' thermal zones, in °C. Never the processor's temperature.
+    zones: Vec<(String, f32)>,
 }
 
-/// Why there is no temperature. `driver_error` is Windows' code when the driver doesn't open.
+/// Why there is no temperature and what to do. `driver_error` is Windows' code when the driver doesn't open.
 #[cfg(any(windows, test))]
 fn why(r: &Reader, driver_error: impl FnOnce() -> Option<i32>) -> String {
     if r.ended || r.rounds == 0 {
-        return "O leitor de temperatura não respondeu.".into();
+        return "O leitor de temperatura não respondeu. Teste de novo. Se continuar, veja se o antivírus bloqueou o PowerShell.".into();
     }
     match &r.lib {
-        None => return "O leitor de temperatura não está instalado.".into(),
-        Some(Err(e)) => return format!("O leitor de temperatura não abriu: {e}"),
+        None => return "O leitor de temperatura não está instalado. Clique em “Instalar leitor de temperatura”.".into(),
+        Some(Err(e)) => return format!("O leitor de temperatura não abriu. Instale de novo. Erro: {e}"),
         // The library lists the sensors of the processors it knows, even without the driver.
         Some(Ok(_)) if r.sensors.is_empty() => return "Este processador não é lido por esta versão do leitor.".into(),
         Some(Ok(_)) => {}
     }
-    if r.pawnio.is_empty() {
-        return "Falta o driver PawnIO.".into();
-    }
     match driver_error() {
+        Some(_) if r.pawnio.is_empty() => "Falta o driver PawnIO. Clique em “Instalar leitor de temperatura”.".into(),
         Some(e) => format!("O driver PawnIO está instalado, mas não abriu (erro {e}). Reinicie o computador. Se continuar, veja se o antivírus ou o anti-cheat de um jogo bloqueou o driver."),
-        None => "O sensor do processador não respondeu.".into(),
+        None => "O sensor do processador não respondeu. Reinicie o computador e teste de novo.".into(),
     }
+}
+
+/// All there is to know about a missing or strange temperature, to copy or photograph. Nothing here says whose computer it is.
+#[cfg(any(windows, test))]
+fn diagnosis(r: &Reader, computer: &str, blind: bool, driver_error: Option<i32>) -> String {
+    let lib = match &r.lib {
+        None => "não instalado".into(),
+        Some(Ok(v)) => format!("versão {v}"),
+        Some(Err(e)) => format!("não abriu: {e}"),
+    };
+    let driver = match (r.pawnio.is_empty(), driver_error) {
+        (true, None) => "abriu, mas não consta como instalado".into(),
+        (true, Some(e)) => format!("não instalado (erro {e})"),
+        (_, None) => format!("versão {}", r.pawnio),
+        (_, Some(e)) => format!("versão {}, não abriu (erro {e})", r.pawnio),
+    };
+    let state = r.now.as_ref().filter(|_| !blind).map_or_else(|| why(r, || driver_error), |(_, t, src)| format!("{t:.1} °C, {src}"));
+    let mut d = format!("{computer}\nLeitor (LibreHardwareMonitor): {lib}\nDriver PawnIO: {driver}\nTemperatura do processador: {state}\nSensores do processador na última leitura:");
+    if r.sensors.is_empty() {
+        d += " nenhum";
+    }
+    for (name, t) in &r.sensors {
+        d += &format!("\n  {name}: {}", t.map_or("sem leitura".into(), |t| format!("{t:.1} °C")));
+    }
+    for (name, t) in &r.zones {
+        d += &format!("\nZona térmica da placa (não é o processador), {name}: {t:.1} °C");
+    }
+    d
 }
 
 /// The driver's own door, the one the library knocks on.
@@ -189,8 +220,8 @@ fn installed(out: &str, check: impl FnOnce() -> Result<(f32, String), String>) -
 #[cfg(any(windows, test))]
 type Latest = Arc<Mutex<Reader>>;
 
-/// Keeps `latest` up to date with what the reader script prints, until it ends. First "lib|", "liberro|" and "pawnio|", if
-/// there is a library; then the rounds. A round is a "t|name|°C" line for each
+/// Keeps `latest` up to date with what the reader script prints, until it ends. First "pawnio|" and, if there is a
+/// library, "lib|" or "liberro|"; then the rounds. A round is a "t|name|°C" line for each
 /// sensor of the processor (no number: no reading) and a "." at the end.
 #[cfg(any(windows, test))]
 fn follow_readings(out: impl std::io::Read, latest: &Latest) {
@@ -209,6 +240,8 @@ fn follow_readings(out: impl std::io::Read, latest: &Latest) {
             latest.lock().unwrap().lib = Some(Err(e.into()));
         } else if let Some(v) = line.strip_prefix("pawnio|") {
             latest.lock().unwrap().pawnio = v.into();
+        } else if let Some((name, t)) = line.strip_prefix("z|").and_then(|l| l.rsplit_once('|')) {
+            latest.lock().unwrap().zones.extend(t.parse().ok().map(|t: f32| (name.to_string(), t / 10.0 - 273.15)));
         } else if let Some((name, t)) = line.strip_prefix("t|").and_then(|l| l.rsplit_once('|')) {
             round.push((name.to_string(), t.parse().ok()));
         }
@@ -248,27 +281,61 @@ fn an_old_reading_is_not_the_current_temperature() {
     assert!(latest.lock().unwrap().ended);
 }
 
+/// The reader after saying this, still open.
+#[cfg(test)]
+fn reader(out: &str) -> Reader {
+    let latest = Latest::default();
+    follow_readings(out.as_bytes(), &latest);
+    let mut l = latest.lock().unwrap();
+    l.ended = false;
+    l.now = cpu_temp(&l.sensors).map(|(t, name)| (Instant::now(), t, format!("sensor do processador ({name})")));
+    std::mem::take(&mut *l)
+}
+
+/// One picture of it is enough to know the cause.
+#[test]
+fn diagnosis_tells_the_whole_story() {
+    let pc = "Processador: Intel(R) Core(TM) i5-8250U\nWindows: build 19045";
+    let ok = reader("lib|0.9.6.0\r\npawnio|2.2.0\r\nt|CPU Package|47.0\r\nt|CPU Core #1 Distance to TjMax|53.0\r\n.\r\nz|ACPI\\ThermalZone\\TZ00_0|3010\r\n");
+    let zone = "Zona térmica da placa (não é o processador), ACPI\\ThermalZone\\TZ00_0: 27.9 °C";
+    assert_eq!(
+        diagnosis(&ok, pc, false, None),
+        format!("{pc}\nLeitor (LibreHardwareMonitor): versão 0.9.6.0\nDriver PawnIO: versão 2.2.0\nTemperatura do processador: 47.0 °C, sensor do processador (CPU Package)\nSensores do processador na última leitura:\n  CPU Package: 47.0 °C\n  CPU Core #1 Distance to TjMax: 53.0 °C\n{zone}")
+    );
+    // The board's zone alone is not a temperature.
+    let zone_only = reader(".\r\nz|ACPI\\ThermalZone\\TZ00_0|3010\r\n");
+    assert!(zone_only.now.is_none());
+    let d = diagnosis(&zone_only, pc, true, Some(2));
+    assert!(d.contains("LibreHardwareMonitor): não instalado\nDriver PawnIO: não instalado (erro 2)\nTemperatura do processador: O leitor de temperatura não está instalado.") && d.contains("última leitura: nenhum") && d.ends_with(zone), "{d}");
+    let blocked = diagnosis(&reader("lib|0.9.6.0\r\npawnio|2.2.0\r\nt|CPU Package|\r\n.\r\n"), pc, true, Some(5));
+    assert!(blocked.contains("Driver PawnIO: versão 2.2.0, não abriu (erro 5)") && blocked.contains("  CPU Package: sem leitura"), "{blocked}");
+
+    // On the screen: the reason at once, the diagnosis when asked for.
+    let mut w = super::Window::new(2);
+    let shared = Shared { samples: vec![Sample { t: 1.0, temp: None, cpu: 0.0 }], why: "Falta o driver PawnIO.".into(), diagnosis: blocked.clone(), ..Default::default() };
+    w.app.teste = Teste { shared: Arc::new(Mutex::new(shared)), started: Some(Instant::now()), running: true, ..Default::default() };
+    let closed = w.texts();
+    assert!(closed.contains("Falta o driver PawnIO.") && !closed.contains(&blocked), "{closed}");
+    w.click("Diagnóstico da temperatura");
+    std::thread::sleep(Duration::from_millis(300)); // opens little by little
+    let open = w.texts();
+    assert!(open.contains(&blocked) && open.contains("Copiar diagnóstico"), "{open}");
+}
+
 /// Regression: every failure was silent, and the installer said "instalado" with nothing reading the processor.
 #[test]
 fn installed_means_the_processor_was_read() {
-    let reader = |out: &str| {
-        let latest = Latest::default();
-        follow_readings(out.as_bytes(), &latest);
-        let mut l = latest.lock().unwrap();
-        l.ended = false; // still open
-        std::mem::take(&mut *l)
-    };
     let said = |out: &str, driver: Option<i32>| why(&reader(out), || driver);
     let lib = "lib|0.9.6.0\r\npawnio|2.2.0\r\n";
-    assert_eq!(said(".\r\n", None), "O leitor de temperatura não está instalado.");
-    assert_eq!(said("liberro|Não foi possível carregar 'HidSharp.dll'\r\n.\r\n", None), "O leitor de temperatura não abriu: Não foi possível carregar 'HidSharp.dll'");
-    assert_eq!(said("lib|0.9.6.0\r\npawnio|\r\nt|Core (Tctl/Tdie)|0.0\r\n.\r\n", Some(2)), "Falta o driver PawnIO.");
+    assert!(said(".\r\n", None).starts_with("O leitor de temperatura não está instalado. Clique em"));
+    assert_eq!(said("liberro|Não foi possível carregar 'HidSharp.dll'\r\n.\r\n", None), "O leitor de temperatura não abriu. Instale de novo. Erro: Não foi possível carregar 'HidSharp.dll'");
+    assert_eq!(said("lib|0.9.6.0\r\npawnio|\r\nt|Core (Tctl/Tdie)|0.0\r\n.\r\n", Some(2)), "Falta o driver PawnIO. Clique em “Instalar leitor de temperatura”.");
     assert!(said(&format!("{lib}t|CPU Package|\r\n.\r\n"), Some(5)).contains("não abriu (erro 5). Reinicie"));
-    assert_eq!(said(&format!("{lib}t|CPU Package|\r\n.\r\n"), None), "O sensor do processador não respondeu.");
+    assert_eq!(said(&format!("{lib}t|CPU Package|\r\n.\r\n"), None), "O sensor do processador não respondeu. Reinicie o computador e teste de novo.");
     // No driver helps a processor the library doesn't know.
     assert_eq!(said("lib|0.9.6.0\r\npawnio|\r\n.\r\n", Some(2)), "Este processador não é lido por esta versão do leitor.");
-    assert_eq!(said(lib, None), "O leitor de temperatura não respondeu.");
-    assert_eq!(why(&Reader { ended: true, ..reader(&format!("{lib}t|CPU Package|50.0\r\n.\r\n")) }, || None), "O leitor de temperatura não respondeu.");
+    assert!(said(lib, None).starts_with("O leitor de temperatura não respondeu."));
+    assert!(why(&Reader { ended: true, ..reader(&format!("{lib}t|CPU Package|50.0\r\n.\r\n")) }, || None).starts_with("O leitor de temperatura não respondeu."));
 
     let ok = || Ok((47.4, "sensor do processador (CPU Package)".to_string()));
     let no = || Err("Falta o driver PawnIO.".to_string());
@@ -347,6 +414,13 @@ impl Thermo {
     fn read(&mut self) -> Option<(f32, String)> {
         current(&self.latest, Instant::now())
     }
+    /// Why there is no temperature (empty if there is) and the whole diagnosis.
+    #[cfg(windows)]
+    fn report(&self, computer: &str, blind: bool) -> (String, String) {
+        let r = self.latest.lock().unwrap();
+        let error = if blind { driver_error() } else { None };
+        (if blind { why(&r, || error) } else { String::new() }, diagnosis(&r, computer, blind, error))
+    }
     /// Opens a new reader, as the next test will, and tries to read the processor.
     #[cfg(windows)]
     fn check() -> Result<(f32, String), String> {
@@ -362,6 +436,10 @@ impl Thermo {
     #[cfg(not(windows))]
     fn ready(&self) -> bool {
         true
+    }
+    #[cfg(not(windows))]
+    fn report(&self, _computer: &str, _blind: bool) -> (String, String) {
+        Default::default()
     }
     #[cfg(not(windows))]
     fn read(&mut self) -> Option<(f32, String)> {
@@ -427,7 +505,13 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
             s.refresh_cpu_usage();
             s.global_cpu_usage()
         }).unwrap_or(0.0);
-        sh.lock().unwrap().samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu });
+        let model = sys.as_ref().and_then(|s| Some(s.cpus().first()?.brand().trim().to_string())).unwrap_or_default();
+        let build = sysinfo::System::kernel_version().unwrap_or_default();
+        let (why, diagnosis) = thermo.report(&format!("Processador: {model}\nWindows: build {build}"), temp.is_none());
+        let mut s = sh.lock().unwrap();
+        s.samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu });
+        (s.why, s.diagnosis) = (why, diagnosis);
+        drop(s);
         ctx.request_repaint();
         temp
     };
@@ -748,8 +832,20 @@ impl Teste {
                                 .color(tema::c().warning),
                         );
                     });
+                    if !sh.why.is_empty() {
+                        ui.label(&sh.why);
+                    }
                     #[cfg(windows)]
                     self.installer(ui);
+                }
+                if !sh.diagnosis.is_empty() {
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new("Diagnóstico da temperatura").show(ui, |ui| {
+                        if ui.add(tema::ghost("copy", "Copiar diagnóstico")).clicked() {
+                            ui.ctx().copy_text(sh.diagnosis.clone());
+                        }
+                        ui.label(egui::RichText::new(&sh.diagnosis).monospace());
+                    });
                 }
             });
             ui.add_space(14.0);
@@ -991,9 +1087,11 @@ fn tile_verdict(s: Shared) -> Option<&'static str> {
 #[test]
 fn reader_only_lists_the_processors_sensors() {
     let s = include_str!("temperatura.ps1");
-    for no in ["Acpi", "ThermalZone", "IsMotherboardEnabled", "-Maximum"] {
+    for no in ["IsMotherboardEnabled", "-Maximum"] {
         assert!(!s.contains(no), "{no}");
     }
+    // The zones have their own mark, for the diagnosis.
+    assert!(s.lines().filter(|l| l.contains("Acpi")).all(|l| l.contains("WriteLine(\"z|")));
     // The library only loads with its dependencies found by name.
     assert!(s.find("add_AssemblyResolve(").unwrap() < s.find("::LoadFrom($dll)").unwrap());
 }

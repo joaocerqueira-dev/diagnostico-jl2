@@ -8,6 +8,9 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 try { $dono = [Diagnostics.Process]::GetProcessById($DonoId) } catch { exit }
 if (-not $dono.Handle) { exit }
 
+# The driver the library reads the processor through.
+[Console]::Out.WriteLine("pawnio|$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO').DisplayVersion)")
+
 # Source 1: the temperature reader downloaded by the program (LibreHardwareMonitor library).
 $lhm = $null
 $dll = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores\LibreHardwareMonitorLib.dll'
@@ -25,7 +28,6 @@ if (Test-Path $dll) {
         $lhm.IsCpuEnabled = $true
         $lhm.Open()
         [Console]::Out.WriteLine("lib|$((Get-Item $dll).VersionInfo.FileVersion)")
-        [Console]::Out.WriteLine("pawnio|$([LibreHardwareMonitor.PawnIo.PawnIo]::Version)")
     } catch {
         $lhm = $null
         # On one line, and without the folders: they have the person's name.
@@ -40,6 +42,7 @@ function Show($name, $value) {
     [Console]::Out.WriteLine("t|$name|$v")
 }
 
+$zones = $false
 do {
     $read = $false
     if ($lhm) {
@@ -59,5 +62,10 @@ do {
         }
     }
     [Console]::Out.WriteLine('.')
+    # Windows' thermal zones (tenths of Kelvin) only go to the diagnosis: the board may give any number, even a fixed one.
+    if (-not $zones) {
+        $zones = $true
+        Get-CimInstance -Namespace root/wmi MSAcpi_ThermalZoneTemperature | ForEach-Object { [Console]::Out.WriteLine("z|$($_.InstanceName)|$($_.CurrentTemperature)") }
+    }
 } while (-not $dono.WaitForExit(900))
 if ($lhm) { $lhm.Close() }
