@@ -15,6 +15,15 @@ const STALE: Duration = Duration::from_secs(10);
 /// How long the test waits for the first temperature: PowerShell and the sensors take a while to open.
 const OPENING: Duration = Duration::from_secs(20);
 
+/// Seconds at rest before the test.
+const REST_SECS: usize = 3;
+// When the measurement isn't to be trusted. Guesses, still to be calibrated in real Windows computers.
+/// Processor use at rest, in %.
+const BUSY_PCT: f32 = 20.0;
+/// How far from the middle a second of the 1 core test may be, and how many may go beyond that.
+const UNEVEN: f64 = 0.10;
+const UNEVEN_SECS: usize = 2;
+
 #[derive(Clone, Copy)]
 struct Sample {
     t: f32,
@@ -30,7 +39,10 @@ struct Shared {
     begin: Option<Instant>,
     samples: Vec<Sample>,
     rates: Vec<f64>, // multi-core work units per second, one per second
+    singles: Vec<f64>, // same, with one core
     single: Option<f64>,
+    /// How the computer was powered, when that slows the processor down.
+    power: Option<&'static str>,
     multi: Option<f64>,
     idle_temp: Option<f32>,
     finished: bool,
@@ -581,6 +593,78 @@ fn the_rest_waits_for_the_first_reading() {
     assert!(waited(true, 60_000, 60_000) < 5_000);
 }
 
+/// What `GetSystemPowerStatus` says that slows the processor down: 0 is on battery and 1 is on mains (255, unknown);
+/// `saver` is 1 with the battery saver on.
+#[cfg(any(windows, test))]
+fn power_issue(ac: u8, saver: u8) -> Option<&'static str> {
+    match (ac, saver) {
+        (_, 1) => Some("A economia de energia do Windows estava ligada, e ela reduz a velocidade. Desligue e repita o teste."),
+        (0, _) => Some("O computador estava na bateria, o que pode reduzir a velocidade. Ligue na tomada e repita o teste."),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn power() -> Option<&'static str> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemPowerStatus(status: *mut [u32; 3]) -> i32;
+    }
+    // SYSTEM_POWER_STATUS: four bytes (mains, battery, charge, saver) and two u32.
+    let mut status = [0u32; 3];
+    // SAFETY: the function fills the 12 bytes of the struct, which has the size and alignment of the array.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    let [ac, _, _, saver] = status[0].to_le_bytes();
+    if ok { power_issue(ac, saver) } else { None }
+}
+
+#[cfg(not(windows))]
+fn power() -> Option<&'static str> {
+    None
+}
+
+/// Why the score may not be the computer's.
+fn doubts(s: &Shared) -> Vec<String> {
+    let mut d = vec![];
+    // The first sample has nothing to compare with. The quietest one: opening the reader also takes some.
+    let busy = s.samples.iter().take(REST_SECS).skip(1).map(|x| x.cpu).reduce(f32::min).unwrap_or(0.0);
+    if busy > BUSY_PCT {
+        d.push(format!("O processador já estava em uso antes do teste ({busy:.0}%). Feche outros programas e repita."));
+    }
+    d.extend(s.power.map(String::from));
+    if let [_, rest @ ..] = &s.singles[..] && !rest.is_empty() {
+        let m = median(rest);
+        if rest.iter().filter(|r| (**r - m).abs() > m * UNEVEN).count() > UNEVEN_SECS {
+            d.push("A velocidade de 1 núcleo variou muito de um segundo para o outro: resultado instável. Repita o teste.".into());
+        }
+    }
+    d
+}
+
+#[test]
+fn a_doubtful_measurement_is_told() {
+    let note = |s: &Shared| results(s).into_iter().find(|i| i.k == "Observação").map(|i| i.v).unwrap_or_default();
+    let with = |cpu: [f32; 3], singles: &[f64], power| {
+        let mut s = Shared { singles: singles.to_vec(), power, ..after_stress(false) };
+        for (x, c) in s.samples.iter_mut().zip(cpu) {
+            x.cpu = c;
+        }
+        s
+    };
+    let even = [20.0, 50.0, 50.0, 51.0, 49.0, 50.0, 50.0, 50.0];
+    // The first use reading is worth nothing, and one bad second is normal.
+    assert_eq!(note(&with([100.0, 3.0, 30.0], &even, None)), "");
+    assert_eq!(note(&with([0.0, 5.0, 5.0], &[20.0, 50.0, 10.0, 50.0, 30.0, 50.0, 50.0, 50.0], None)), "");
+    assert!(note(&with([0.0, 35.0, 40.0], &even, None)).contains("já estava em uso antes do teste (35%). Feche outros programas"));
+    assert!(note(&with([0.0, 5.0, 5.0], &[20.0, 50.0, 30.0, 70.0, 35.0, 50.0, 65.0, 50.0], None)).contains("resultado instável"));
+    let battery = with([0.0, 5.0, 5.0], &even, power_issue(0, 0));
+    assert!(note(&battery).contains("na bateria"));
+    // No score, nothing to doubt.
+    assert!(!note(&Shared { canceled: true, ..battery }).contains("bateria"));
+    assert!(power_issue(0, 1).unwrap().contains("economia de energia") && power_issue(1, 1).is_some());
+    assert_eq!((power_issue(1, 0), power_issue(255, 0)), (None, None));
+}
+
 fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
     let set = |f: &dyn Fn(&mut Shared)| {
         f(&mut sh.lock().unwrap());
@@ -632,7 +716,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
 
     set(&|s| s.phase = "Medindo a temperatura em repouso...".into());
     let mut idle = None;
-    for _ in 0..3 {
+    for _ in 0..REST_SECS {
         if stop.load(Relaxed) {
             return give_up();
         }
@@ -662,7 +746,11 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     if stop.load(Relaxed) {
         return give_up();
     }
-    set(&|s| s.single = pace(&singles));
+    set(&|s| {
+        s.single = pace(&singles);
+        s.singles = singles.clone();
+        s.power = power();
+    });
 
     // Phase 2: every core for the chosen time.
     let ops = Arc::new(AtomicU64::new(0));
@@ -695,7 +783,10 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     for h in hs {
         let _ = h.join();
     }
-    set(&|s| s.stress_end = s.samples.len());
+    set(&|s| {
+        s.stress_end = s.samples.len();
+        s.power = s.power.or_else(power); // unplugged in the middle
+    });
     if canceled {
         return give_up();
     }
@@ -886,7 +977,8 @@ fn results(s: &Shared) -> Vec<Item> {
     if let Some(v) = stability(s).filter(|_| !s.canceled) {
         i.push(kv("Estabilidade do desempenho", v));
     }
-    let mut notes = vec![];
+    let doubts = if s.canceled { vec![] } else { doubts(s) };
+    let mut notes: Vec<&str> = doubts.iter().map(String::as_str).collect();
     if s.canceled {
         notes.push("Teste cancelado antes do fim, por isso não há pontuação.");
     }
@@ -991,14 +1083,15 @@ impl Teste {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if self.running {
-                        ui.add(egui::Spinner::new().color(tema::c().accent));
+                        // Not a spinner: it redraws the window all the time, and that takes from what is being measured.
+                        tema::inline(ui, "gauge", tema::c().accent);
                     } else if sh.canceled {
                         tema::inline(ui, "close", tema::c().muted);
                     } else {
                         tema::inline(ui, "circle-check", tema::c().success);
                     }
                     ui.label(egui::RichText::new(if sh.canceled { "Cancelado" } else { &sh.phase }).family(tema::bold()));
-                    let total = 3 + SINGLE_SECS + self.minutes * 60 + 5;
+                    let total = REST_SECS as u64 + SINGLE_SECS + self.minutes * 60 + 5;
                     let el = if self.running {
                         sh.begin.map_or(0, |b| b.elapsed().as_secs()).min(total)
                     } else if sh.canceled {
@@ -1226,7 +1319,7 @@ fn canceling_is_quick_and_gives_no_result() {
 fn after_stress(canceled: bool) -> Shared {
     Shared {
         phase: if canceled { "Estressando todos os núcleos (4 threads)..." } else { "Concluído" }.into(),
-        samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: 100.0 }).collect(),
+        samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: if t < 3 { 5.0 } else { 100.0 } }).collect(),
         rates: vec![100.0; 30],
         single: Some(50.0),
         multi: (!canceled).then_some(100.0),
@@ -1359,4 +1452,20 @@ fn without_a_reading_the_tab_says_so() {
     assert!(warned(&[Some(50.0), None, None, None]));
     assert!(!warned(&[Some(50.0), None, None]), "up to two late ones are normal");
     assert!(!warned(&[None, Some(50.0)]));
+}
+
+/// Regression: the spinner redrew the window without a pause, taking processor time from what was being measured.
+#[test]
+fn the_screen_rests_while_it_measures() {
+    let mut w = super::Window::new(2);
+    let shared = Shared { phase: "Medindo o desempenho de 1 núcleo...".into(), ..after_stress(false) };
+    w.app.teste = Teste { shared: Arc::new(Mutex::new(Shared { finished: false, ..shared })), started: Some(Instant::now()), running: true, ..Default::default() };
+    // The first frames settle the layout.
+    let mut wait = Duration::ZERO;
+    for _ in 0..6 {
+        let mut out = w.ctx.clone().run_ui(Default::default(), |ui| w.app.teste.ui(ui));
+        out.textures_delta.clear();
+        wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert!(wait >= Duration::from_secs(1), "{wait:?}");
 }
