@@ -159,7 +159,9 @@ fn holds(script: &str, cond: &str, vars: &[(&str, &str)]) -> bool {
     let num = |n: &str| val(n).map_or(0.0, |v| v.parse::<f64>().unwrap());
     let term = |t: &str| {
         let t = t.trim().trim_matches(['(', ')']);
-        if let Some(n) = t.strip_prefix("$null -ne ") {
+        if let Some(n) = t.strip_prefix("-not ") {
+            num(n) == 0.0
+        } else if let Some(n) = t.strip_prefix("$null -ne ") {
             val(n).is_some()
         } else if let Some((n, s)) = t.split_once(" -eq ") {
             val(n) == Some(s.trim_matches('\''))
@@ -168,7 +170,10 @@ fn holds(script: &str, cond: &str, vars: &[(&str, &str)]) -> bool {
         } else if let Some((n, x)) = t.split_once(" -ge ") {
             num(n) >= x.parse().unwrap()
         } else if let Some((n, x)) = t.split_once(" -ne ") {
-            num(n) != x.parse::<f64>().unwrap()
+            match x.parse::<f64>() {
+                Ok(x) => num(n) != x,
+                Err(_) => val(n) != Some(x.trim_matches('\'')),
+            }
         } else if let Some((n, x)) = t.split_once(" -band ") {
             num(n) as u64 & x.parse::<u64>().unwrap() != 0
         } else {
@@ -177,7 +182,10 @@ fn holds(script: &str, cond: &str, vars: &[(&str, &str)]) -> bool {
             val(t).is_some_and(|v| v != "0" && !v.is_empty()) || def.is_some_and(|d| holds(script, d, vars))
         }
     };
-    cond.split(" -or ").any(|c| c.split(" -and ").all(term))
+    let any: Vec<_> = cond.split(" -or ").collect();
+    // PowerShell gives -and and -or the same precedence: mixed, the -and needs its parentheses.
+    assert!(any.len() == 1 || any.iter().all(|c| !c.contains(" -and ") || c.starts_with('(')), "{cond}");
+    any.into_iter().any(|c| c.split(" -and ").all(term))
 }
 
 /// Regression: USB, RAID and virtual disks, or any disk without administrator, were "Boa" with nothing read.
@@ -376,7 +384,13 @@ fn sata_life_left_depends_on_the_maker() {
 fn nvme_log_gives_the_verdict() {
     let s = include_str!("saude.ps1");
     // The numbers in the order of `nvme::Health`; with no log all are $null, and what Windows knows stays.
-    assert!(s.contains("$crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = $Nvme[[int]$dd.Index]"));
+    // Regression: the adapter may answer for another disk, and a failing hard disk became a healthy "SSD NVMe".
+    let mine = s.split_once("$crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = if (").expect("any disk takes the log").1;
+    let (cond, rest) = mine.split_once(") { ").unwrap();
+    assert!(rest.starts_with("$Nvme[[int]$dd.Index] }\n"));
+    let takes = |tipo: &'static str, smart: &'static str| holds(s, cond, &[("$tipo", tipo), ("$at.Count", smart)]);
+    assert!(takes("SSD NVMe", "0") && takes("SSD NVMe", "20") && takes("", "0") && takes("SSD", "0"));
+    assert!(!takes("HD", "0") && !takes("HD", "20") && !takes("SSD", "20") && !takes("", "20"));
     assert!(s.contains("if ($null -ne $crit) { $tipo = 'SSD NVMe' }"));
     // The life used may pass 100%: nothing is left then, never less than nothing.
     let shown = s.split_once("if ($null -ne $uso) { $wear = $uso }\n").unwrap().1;
@@ -388,6 +402,9 @@ fn nvme_log_gives_the_verdict() {
     let spare = |falta: &'static str, limite: &'static str| verdict(&[("$crit", "0"), ("$falta", falta), ("$limite", limite)]);
     assert_eq!((spare("-90", "10"), spare("0", "10"), spare("1", "10"), spare("0", "100")), ("", "Atenção", "Ruim", ""));
     assert_eq!((verdict(&[("$erros", "0")]), verdict(&[("$erros", "2")])), ("", "Atenção"));
+    // Units of 512,000 bytes: 1,953,125 of them are 1 TB (decimal, as the makers count).
+    let tb: f64 = s.split_once("KV 'Total gravado' ('{0:N2} TB' -f ([double]$grav * ").unwrap().1.split_once("))").unwrap().0.parse().unwrap();
+    assert!((1_953_125.0 * tb - 1.0).abs() < 1e-12, "{tb}");
 }
 
 /// Windows refuses to start a program whose command line passes 32,767 characters.

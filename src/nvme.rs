@@ -5,7 +5,8 @@
 /// power cycles, hours on, unsafe shutdowns and media errors.
 pub type Health = [u64; 10];
 
-/// The 512 bytes of log page 2. `None` when they are all the same: some drivers accept the question and leave them blank.
+/// The 512 bytes of log page 2. `None` when they are all the same, or when everything that tells how the drive is came as
+/// zero: some drivers accept the question and leave the answer blank.
 fn health(log: &[u8]) -> Option<Health> {
     if log.len() != 512 || log.iter().all(|b| *b == log[0]) {
         return None;
@@ -13,7 +14,19 @@ fn health(log: &[u8]) -> Option<Health> {
     // Counters have 128 bits.
     let count = |at: usize| u64::try_from(u128::from_le_bytes(log[at..at + 16].try_into().unwrap())).unwrap_or(u64::MAX);
     let kelvin = u16::from_le_bytes([log[1], log[2]]);
-    Some([log[0].into(), kelvin.saturating_sub(273).into(), log[3].into(), log[4].into(), log[5].into(), count(48), count(112), count(128), count(144), count(160)])
+    let read = [log[0].into(), kelvin.saturating_sub(273).into(), log[3].into(), log[4].into(), log[5].into(), count(48), count(112), count(128), count(144), count(160)];
+    let [_, _, spare, limit, used, _, cycles, hours, ..] = read;
+    (spare | limit | used | cycles | hours != 0).then_some(read)
+}
+
+/// Each disk, whether its adapter was the one to answer, and the log. The adapter may speak for another disk: a log that
+/// also came from a neighbor has no known owner. The warning, the temperature and the units written change by themselves.
+fn own(logs: &[(u32, bool, Health)]) -> Vec<(u32, Health)> {
+    let lasting = |h: &Health| (h[2..5].to_vec(), h[6..].to_vec());
+    logs.iter()
+        .filter(|(disk, adapter, log)| !adapter || !logs.iter().any(|(d, _, l)| d != disk && lasting(l) == lasting(log)))
+        .map(|(disk, _, log)| (*disk, *log))
+        .collect()
 }
 
 /// The log inside what Windows answered: a descriptor (version and size), then the protocol data, which says where the log is.
@@ -37,11 +50,15 @@ pub fn table(disks: &[(u32, Health)]) -> String {
 /// Every NVMe drive that answers. At most 16, so that the script still fits in the command line.
 #[cfg(windows)]
 pub fn read_all() -> Vec<(u32, Health)> {
-    (0..32).filter_map(|n| Some((n, read(n)?))).take(16).collect()
+    let logs: Vec<_> = (0..32).filter_map(|n| read(n).map(|(adapter, log)| (n, adapter, log))).collect();
+    let mut disks = own(&logs);
+    disks.truncate(16);
+    disks
 }
 
+/// The log, and whether it was the adapter that gave it.
 #[cfg(windows)]
-fn read(disk: u32) -> Option<Health> {
+fn read(disk: u32) -> Option<(bool, Health)> {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -58,7 +75,7 @@ fn read(disk: u32) -> Option<Health> {
         // SAFETY: the handle is open during the call, and both lengths are the size of the buffer, which outlives it.
         let ok = unsafe { DeviceIoControl(drive.as_raw_handle(), IOCTL_STORAGE_QUERY_PROPERTY, buf.as_ptr(), size, buf.as_mut_ptr(), size, &mut returned, std::ptr::null_mut()) };
         let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_le_bytes()).take(returned as usize).collect();
-        if ok == 0 { None } else { health(log_in(&bytes)?) }
+        if ok == 0 { None } else { Some((property == 49, health(log_in(&bytes)?)?)) }
     })
 }
 
@@ -73,8 +90,18 @@ fn health_log_is_read_field_by_field() {
     log[160 + 8] = 1; // 2^64 errors
     let read = Some([4, 42, 97, 10, 104, 2_000_000, 200, 5000, 7, u64::MAX]);
     assert_eq!(health(&log), read);
-    // Left blank by the driver.
+    // Left blank by the driver, whole or in everything that tells how the drive is.
     assert_eq!((health(&[0; 512]), health(&[0xFF; 512]), health(&log[..511])), (None, None, None));
+    for at in [1, 32, 48, 200] {
+        let mut partial = [0; 512];
+        partial[at] = 77;
+        assert_eq!(health(&partial), None, "only byte {at}");
+    }
+    for at in [3, 4, 5, 112, 128] {
+        let mut enough = [0; 512];
+        enough[at] = 1;
+        assert!(health(&enough).is_some(), "byte {at}");
+    }
 
     let mut answer = vec![0; 48];
     for (at, v) in [(0, 48u32), (4, 48), (8, 3), (12, 2), (16, 2), (24, 40), (28, 512)] {
@@ -91,4 +118,19 @@ fn health_log_is_read_field_by_field() {
     }
     assert_eq!((table(&[]).as_str(), table(&[(0, [1; 10]), (3, [2; 10])]).as_str()), ("$Nvme = @{}", "$Nvme = @{0=1,1,1,1,1,1,1,1,1,1;3=2,2,2,2,2,2,2,2,2,2}"));
     assert_eq!(table(&[(1, [0, 0, 0, 0, 0, 0, 0, 0, 0, u64::MAX])]), "$Nvme = @{1=0,0,0,0,0,0,0,0,0,999999999999}");
+}
+
+/// Regression: the adapter answers for any of its disks, so the log of an SSD could be shown as the one of its neighbor.
+#[test]
+fn a_log_of_unknown_owner_is_dropped() {
+    let a = [0, 40, 100, 10, 3, 5000, 200, 900, 7, 0];
+    // The same drive a moment later: warmer, and with more written.
+    let later = [0, 41, 100, 10, 3, 5001, 200, 900, 7, 0];
+    let b = [0, 40, 100, 10, 3, 5000, 200, 901, 7, 0];
+    let kept = |logs: &[(u32, bool, Health)]| own(logs).iter().map(|l| l.0).collect::<Vec<_>>();
+    assert_eq!(kept(&[(0, true, a), (1, true, later)]), [0; 0]);
+    // Disk 0 answered by itself: the copy is the one that goes.
+    assert_eq!(kept(&[(0, false, a), (1, true, later), (2, true, b)]), [0, 2]);
+    assert_eq!(kept(&[(0, false, a), (1, false, a)]), [0, 1]);
+    assert_eq!(own(&[(3, true, a)]), [(3, a)]);
 }

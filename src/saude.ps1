@@ -58,7 +58,8 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
 
         $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
         # The drive's own health log (NVMe), read by the program (nvme.rs). Without it these are all empty.
-        $crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = $Nvme[[int]$dd.Index]
+        # An adapter may answer for another of its disks: never believed for a hard disk, nor for one that has a SMART table.
+        $crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = if ($tipo -eq 'SSD NVMe' -or ($tipo -ne 'HD' -and -not $at.Count)) { $Nvme[[int]$dd.Index] }
         if ($null -ne $crit) { $tipo = 'SSD NVMe' }
         # SSD makers give 187, 197 and 198 other meanings (reads done, a flag that comes and goes). An unknown type counts as a hard disk.
         $hd = $tipo -notlike 'SSD*'
