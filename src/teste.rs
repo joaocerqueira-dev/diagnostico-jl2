@@ -29,6 +29,8 @@ struct Sample {
     t: f32,
     temp: Option<f32>,
     cpu: f32,
+    /// Real speed of the processor, in % of its base.
+    clock: Option<f32>,
 }
 
 #[derive(Default, Clone)]
@@ -417,7 +419,7 @@ fn diagnosis_tells_the_whole_story() {
 
     // On the screen: the reason at once, the diagnosis when asked for.
     let mut w = super::Window::new(2);
-    let shared = Shared { samples: vec![Sample { t: 1.0, temp: None, cpu: 0.0 }], why: "Falta o driver PawnIO.".into(), diagnosis: blocked.clone(), ..Default::default() };
+    let shared = Shared { samples: vec![Sample { t: 1.0, temp: None, cpu: 0.0, clock: None }], why: "Falta o driver PawnIO.".into(), diagnosis: blocked.clone(), ..Default::default() };
     w.app.teste = Teste { shared: Arc::new(Mutex::new(shared)), started: Some(Instant::now()), running: true, ..Default::default() };
     let closed = w.texts();
     assert!(closed.contains("Falta o driver PawnIO.") && !closed.contains(&blocked), "{closed}");
@@ -593,6 +595,93 @@ fn the_rest_waits_for_the_first_reading() {
     assert!(waited(true, 60_000, 60_000) < 5_000);
 }
 
+/// Windows' own counter of how fast the processor really runs, in % of its base speed (more than 100 is the turbo).
+/// It needs no driver. No answer at the first call, nor when anything fails.
+#[cfg(windows)]
+fn clock_reader() -> impl FnMut() -> Option<f32> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Value {
+        status: u32,
+        double: f64,
+    }
+    #[link(name = "pdh")]
+    unsafe extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut isize) -> u32;
+        fn PdhAddEnglishCounterW(query: isize, path: *const u16, user: usize, counter: *mut isize) -> u32;
+        fn PdhCollectQueryData(query: isize) -> u32;
+        fn PdhGetFormattedCounterValue(counter: isize, format: u32, kind: *mut u32, value: *mut Value) -> u32;
+        fn PdhCloseQuery(query: isize) -> u32;
+    }
+    const DOUBLE_NOCAP100: u32 = 0x200 | 0x8000; // without the second one the turbo is cut to 100
+    struct Query(isize);
+    impl Drop for Query {
+        fn drop(&mut self) {
+            // SAFETY: the query was opened and is closed only here.
+            unsafe { PdhCloseQuery(self.0) };
+        }
+    }
+    let path: Vec<u16> = "\\Processor Information(_Total)\\% Processor Performance\0".encode_utf16().collect();
+    let (mut handle, mut counter) = (0, 0);
+    // SAFETY: the handles are written to variables that outlive the calls, and `path` ends in zero.
+    let query = (unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut handle) } == 0).then(|| Query(handle));
+    let query = query.filter(|q| unsafe { PdhAddEnglishCounterW(q.0, path.as_ptr(), 0, &mut counter) } == 0);
+    move || {
+        let q = query.as_ref()?;
+        let mut v = Value::default();
+        // SAFETY: both handles are open while `query` lives, and `Value` is PDH_FMT_COUNTERVALUE with the double of its union.
+        let ok = unsafe { PdhCollectQueryData(q.0) == 0 && PdhGetFormattedCounterValue(counter, DOUBLE_NOCAP100, std::ptr::null_mut(), &mut v) == 0 };
+        (ok && v.status <= 1 && v.double > 0.0 && v.double < 1000.0).then_some(v.double as f32)
+    }
+}
+
+#[cfg(not(windows))]
+fn clock_reader() -> impl FnMut() -> Option<f32> {
+    || None
+}
+
+/// Some computers (virtualization on) answer 100 all the time: that is no measurement.
+fn clock_moves(s: &Shared) -> bool {
+    s.samples.iter().filter_map(|x| x.clock).any(|c| (c - 100.0).abs() > 0.5)
+}
+
+/// Speed at the start and at the end of the stress, in the same seconds as the drop in performance.
+fn clock_range(s: &Shared) -> Option<(f64, f64)> {
+    if !clock_moves(s) {
+        return None;
+    }
+    let stress = &s.samples[s.stress_end.checked_sub(s.rates.len())?..s.stress_end];
+    let clocks: Vec<f64> = stress.iter().map(|x| x.clock.map(f64::from)).collect::<Option<_>>()?;
+    let drop = throttle_pct(&clocks)?;
+    let start = pace(&clocks)?;
+    Some((start, start * (1.0 - drop / 100.0)))
+}
+
+#[test]
+fn clock_is_shown_only_when_measured() {
+    // 3 s at rest, 8 s with one core, 30 s of stress, 5 s cooling down.
+    let with = |clock: &dyn Fn(usize) -> Option<f32>| {
+        let mut s = after_stress(false);
+        for (i, x) in s.samples.iter_mut().enumerate() {
+            x.clock = clock(i);
+        }
+        s
+    };
+    let row = |s: &Shared| results(s).into_iter().find(|i| i.k == "Velocidade do processador").map(|i| i.v);
+    let turbo = |i: usize| (i > 0).then_some(match i { 0..11 => 150.0, 11..25 => 135.4, 25..41 => 112.2, _ => 60.0 });
+    let s = with(&turbo);
+    assert_eq!(row(&s).as_deref(), Some("início 135%, fim 112% da frequência base"));
+    assert!(screen(s).lines().any(|l| l == "a 60% da frequência base"));
+    // Stuck at 100, absent, or missing in part of the stress: no row, and nothing on the tile.
+    for s in [with(&|_| Some(100.0)), with(&|_| None)] {
+        assert_eq!(row(&s), None);
+        assert!(!screen(s).contains("frequência base"));
+    }
+    assert_eq!(row(&with(&|i| turbo(i).filter(|_| i != 20))), None);
+    // Nothing measured in the stress.
+    assert_eq!(clock_range(&Shared::default()), None);
+}
+
 /// What `GetSystemPowerStatus` says that slows the processor down: 0 is on battery and 1 is on mains (255, unknown);
 /// `saver` is 1 with the battery saver on.
 #[cfg(any(windows, test))]
@@ -676,6 +765,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     let t0 = Instant::now();
     set(&|s| s.begin = Some(t0));
     let mut sys = sysinfo::System::new().ok();
+    let mut read_clock = clock_reader();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
     // Sample once a second; returns false when the test must stop.
@@ -690,6 +780,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
             s.refresh_cpu_usage();
             s.global_cpu_usage()
         }).unwrap_or(0.0);
+        let clock = read_clock();
         let model = sys.as_ref().and_then(|s| Some(s.cpus().first()?.brand().trim().to_string())).unwrap_or_default();
         let build = sysinfo::System::kernel_version().unwrap_or_default();
         let (why, diagnosis) = thermo.report(&format!("Processador: {model}\nWindows: build {build}"), temp.is_none());
@@ -700,7 +791,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         }
         let mut s = sh.lock().unwrap();
         track(&mut s.rows, now);
-        s.samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu });
+        s.samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu, clock });
         (s.why, s.diagnosis) = (why, diagnosis);
         drop(s);
         ctx.request_repaint();
@@ -866,9 +957,12 @@ fn stability(s: &Shared) -> Option<String> {
     if p <= 10.0 {
         return Some("Boa - desempenho estável".into());
     }
+    // It did less work at the same speed: someone else was using the processor.
+    let same_clock = clock_range(s).is_some_and(|(start, end)| end >= start * 0.95);
     let at_limit = s.rows.iter().any(|r| r.what == MARGIN && r.min < 0.5);
     Some(match max_temp(s) {
         Some(t) if at_limit || t >= 95.0 => format!("Atenção - caiu {p:.0}% durante o teste, compatível com superaquecimento (máxima de {t:.0} °C)"),
+        _ if same_clock => format!("Caiu {p:.0}% durante o teste, mas a velocidade do processador se manteve. Pode ser outro programa usando o computador."),
         Some(t) if t < 85.0 && !unseen_stress(s) => format!("Caiu {p:.0}% durante o teste. Não parece calor (máxima de {t:.0} °C). Pode ser o limite de potência do processador, que é normal."),
         _ => format!("Caiu {p:.0}% durante o teste. Causa não identificada."),
     })
@@ -896,6 +990,16 @@ fn heat_is_only_blamed_with_proof() {
     for unknown in [said(Some(90.0), 80.0, false, None), said(None, 80.0, false, None), said(Some(70.0), 80.0, true, None)] {
         assert_eq!(unknown, "Caiu 20% durante o teste. Causa não identificada.");
     }
+    // The work fell and the processor's speed didn't.
+    let shared = |temp: f32, last: f32| {
+        let mut s = after_stress(false);
+        s.rates = (0..30).map(|i| if i < 15 { 100.0 } else { 80.0 }).collect();
+        s.samples.iter_mut().enumerate().for_each(|(i, x)| (x.temp, x.clock) = (Some(temp), Some(if i < 26 { 130.0 } else { last })));
+        stability(&s).unwrap()
+    };
+    assert!(shared(70.0, 129.0).contains("outro programa"));
+    assert!(shared(70.0, 105.0).contains("Não parece calor"));
+    assert!(shared(97.0, 129.0).contains("superaquecimento"));
 }
 
 /// Speed since the last call, by the time that really passed: a "second" of the test takes a little more.
@@ -976,6 +1080,9 @@ fn results(s: &Shared) -> Vec<Item> {
     }
     if let Some(v) = stability(s).filter(|_| !s.canceled) {
         i.push(kv("Estabilidade do desempenho", v));
+    }
+    if let Some((start, end)) = clock_range(s).filter(|_| !s.canceled) {
+        i.push(kv("Velocidade do processador", format!("início {start:.0}%, fim {end:.0}% da frequência base")));
     }
     let doubts = if s.canceled { vec![] } else { doubts(s) };
     let mut notes: Vec<&str> = doubts.iter().map(String::as_str).collect();
@@ -1117,7 +1224,7 @@ impl Teste {
                 let t = |o: Option<f32>| o.map(|t| format!("{t:.0} °C")).unwrap_or("—".into());
                 tema::tile(ui, "thermometer", "Temperatura agora", &t(cur.and_then(|s| s.temp)), &sh.source, w);
                 tema::tile(ui, "flame", "Temperatura máxima", &t(max_temp), verdict(&sh).unwrap_or(""), w);
-                tema::tile(ui, "cpu", "Uso do processador", &cur.map(|s| format!("{:.0}%", s.cpu)).unwrap_or("—".into()), "", w);
+                tema::tile(ui, "cpu", "Uso do processador", &cur.map(|s| format!("{:.0}%", s.cpu)).unwrap_or("—".into()), &cur.and_then(|s| s.clock).filter(|_| clock_moves(&sh)).map(|c| format!("a {c:.0}% da frequência base")).unwrap_or_default(), w);
                 tema::tile(ui, "trophy", "Pontuação", &score, score_sub, w);
             });
             ui.add_space(14.0);
@@ -1319,7 +1426,7 @@ fn canceling_is_quick_and_gives_no_result() {
 fn after_stress(canceled: bool) -> Shared {
     Shared {
         phase: if canceled { "Estressando todos os núcleos (4 threads)..." } else { "Concluído" }.into(),
-        samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: if t < 3 { 5.0 } else { 100.0 } }).collect(),
+        samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: if t < 3 { 5.0 } else { 100.0 }, clock: None }).collect(),
         rates: vec![100.0; 30],
         single: Some(50.0),
         multi: (!canceled).then_some(100.0),
@@ -1442,7 +1549,7 @@ fn reader_only_lists_the_processors_sensors() {
 #[test]
 fn without_a_reading_the_tab_says_so() {
     let warned = |temps: &[Option<f32>]| {
-        let texts = screen(Shared { samples: temps.iter().map(|t| Sample { t: 1.0, temp: *t, cpu: 0.0 }).collect(), ..Default::default() });
+        let texts = screen(Shared { samples: temps.iter().map(|t| Sample { t: 1.0, temp: *t, cpu: 0.0, clock: None }).collect(), ..Default::default() });
         let warned = texts.contains("Sem leitura da temperatura do processador");
         assert_eq!(warned, texts.contains("a parada automática a 100 °C está sem efeito"), "{texts}");
         warned
