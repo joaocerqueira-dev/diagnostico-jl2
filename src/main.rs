@@ -57,11 +57,18 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
+/// The script without comment lines and indentation: Windows takes at most 32,767 characters in a command line, and each
+/// one of the script becomes 2.7 of them. Safe because no script here has a text that spans lines (see the test).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lean(script: &str) -> String {
+    script.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with('#')).collect::<Vec<_>>().join("\n")
+}
+
 /// Builds a hidden PowerShell process running `script` (Windows only).
 #[cfg(windows)]
 fn ps_command(script: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let utf16: Vec<u8> = lean(script).encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)])
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -620,6 +627,35 @@ fn b64_matches_rfc4648() {
     assert_eq!(b64(b"f"), "Zg==");
     assert_eq!(b64(b"fo"), "Zm8=");
     assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+}
+
+#[test]
+fn lean_scripts_do_the_same() {
+    assert_eq!(lean("# note\nif ($a) {\n    # note\n\n    'x #1'  # note\n}\n"), "if ($a) {\n'x #1'  # note\n}");
+    let scripts = [
+        include_str!("coletar.ps1"),
+        include_str!("instalar_sensor.ps1"),
+        include_str!("saude.ps1"),
+        include_str!("temperatura.ps1"),
+        include_str!("usb_gravar.ps1"),
+        include_str!("usb_listar.ps1"),
+    ];
+    for line in scripts.iter().flat_map(|s| s.lines()) {
+        // A text still open at the end of the line would go on in the next one, where spaces and "#" matter.
+        let (mut open, mut last) = (None, ' ');
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match open {
+                None if c == '#' && " \t;{(".contains(last) => break,
+                None if c == '\'' || c == '"' => open = Some(c),
+                Some(q) if c == q => open = None,
+                _ if c == '`' && open != Some('\'') => assert!(chars.next().is_some(), "goes on in the next line: {line}"),
+                _ => {}
+            }
+            last = c;
+        }
+        assert_eq!(open, None, "{line}");
+    }
 }
 
 fn main() -> eframe::Result {
