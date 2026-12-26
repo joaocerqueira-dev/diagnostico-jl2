@@ -65,10 +65,10 @@ Remove-Item "$env:windir\Prefetch\*" -Force -ErrorAction SilentlyContinue
     Tweak {
         cat: "Inicialização e serviços",
         title: "Apps desnecessários na inicialização",
-        desc: "Desativa a abertura automática de apps comuns que não são essenciais (Spotify, Discord, Steam, Teams pessoal, Edge em segundo plano...). Dá para reativar no Gerenciador de Tarefas.",
+        desc: "Desativa a abertura automática de apps comuns que não são essenciais (Spotify, Discord, Steam, Edge em segundo plano...). Dá para reativar no Gerenciador de Tarefas.",
         rec: false,
         ps: r#"
-$pat = 'Spotify|Discord|Steam|EpicGames|Skype|Teams|Zoom|CCleaner|uTorrent|qBittorrent|EADM|Origin|Battle\.net|GalaxyClient|Opera Browser Assistant|MicrosoftEdgeAutoLaunch|AdobeGCInvoker|Adobe Creative Cloud|Lghub|Razer'
+$pat = 'Spotify|Discord|\bSteam\b|EpicGames|Skype|\bZoom\b|CCleaner|uTorrent|qBittorrent|EADM|\bOrigin\b|Battle\.net|GalaxyClient|Opera Browser Assistant|MicrosoftEdgeAutoLaunch|AdobeGCInvoker|Adobe Creative Cloud|Lghub|Razer'
 $sets = @(
     @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'),
     @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'),
@@ -234,6 +234,32 @@ fn registry_tweaks_keep_what_was_there() {
     let create = helper.split_once("if (-not (Test-Path -Path $key)) { New-Item -Path $key -Force -ErrorAction Stop").expect("creates without looking").1;
     assert!(create.contains("Set-ItemProperty -Path $key ") && create.matches("-ErrorAction Stop").count() == 1);
     assert_eq!(PROLOGUE.matches("New-Item -").count(), 1);
+}
+
+/// Regression: "Teams" turned off the one used at work (the personal one doesn't start from this key), and "Zoom" turned
+/// off ZoomText, the screen magnifier of people with low vision. "Steam" is also in the middle of "MSTeams".
+#[test]
+fn startup_tweak_spares_work_and_accessibility() {
+    let t = TWEAKS.iter().find(|t| t.title == "Apps desnecessários na inicialização").unwrap();
+    let pat = t.ps.split_once("$pat = '").unwrap().1.split_once('\'').unwrap().0;
+    // PowerShell's -match for what this list uses: "|", "\." and "\bword\b", ignoring case.
+    let disabled = |name: &str| {
+        let name = name.to_lowercase();
+        pat.split('|').any(|p| {
+            let word = p.strip_prefix("\\b").and_then(|p| p.strip_suffix("\\b"));
+            let text = word.unwrap_or(p).replace("\\.", ".").to_lowercase();
+            assert!(!text.contains(['\\', '(', '[', '*', '+', '?', '^', '$']), "the test can't read {p}");
+            let part_of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            name.match_indices(&text).any(|(i, m)| word.is_none() || !part_of_word(name[..i].chars().last()) && !part_of_word(name[i + m.len()..].chars().next()))
+        })
+    };
+    for name in ["com.squirrel.Teams.Teams", "MSTeams", "ZoomText", "ZoomText 2024", "OriginalDriverTray"] {
+        assert!(!disabled(name), "{name}");
+    }
+    for name in ["Zoom", "Spotify", "Discord", "EADM", "Origin", "Steam", "Battle.net", "MicrosoftEdgeAutoLaunch_0A1B"] {
+        assert!(disabled(name), "{name}");
+    }
+    assert!(!t.desc.contains("Teams"));
 }
 
 /// Runs one PowerShell step; returns its output lines and whether it succeeded.
