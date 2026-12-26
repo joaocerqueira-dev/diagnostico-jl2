@@ -79,9 +79,8 @@ foreach ($s in $sets) {
     $run = Get-Item $s[0] -ErrorAction SilentlyContinue; if (-not $run) { continue }
     foreach ($name in $run.GetValueNames()) {
         if ($name -notmatch $pat) { continue }
-        if (-not (Test-Path $s[1])) { New-Item $s[1] -Force | Out-Null }
         # Same flag the Task Manager writes: first byte 3 = disabled.
-        Set-ItemProperty $s[1] -Name $name -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
+        Set-Reg $s[1] $name ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) Binary
         "Desativado na inicialização: $name"; $n++
     }
 }
@@ -94,8 +93,7 @@ if ($n -eq 0) { 'Nenhum app conhecido encontrado na inicialização' } else { "$
         desc: "Reduz o envio de dados de diagnóstico e desativa os serviços de telemetria (DiagTrack, dmwappushservice).",
         rec: true,
         ps: r#"
-New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Force | Out-Null
-Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name AllowTelemetry -Value 0 -Type DWord
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' AllowTelemetry 0 DWord
 foreach ($s in 'DiagTrack', 'dmwappushservice') {
     Stop-Service $s -Force -ErrorAction SilentlyContinue
     Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
@@ -116,10 +114,8 @@ foreach ($s in 'Fax', 'MapsBroker', 'RetailDemo', 'XblGameSave', 'XboxNetApiSvc'
         "Serviço desativado: $s"
     }
 }
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications'
-New-Item $k -Force | Out-Null; Set-ItemProperty $k -Name GlobalUserDisabled -Value 1 -Type DWord
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search'
-New-Item $k -Force | Out-Null; Set-ItemProperty $k -Name BackgroundAppGlobalToggle -Value 0 -Type DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' GlobalUserDisabled 1 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' BackgroundAppGlobalToggle 0 DWord
 'Apps da Loja impedidos de rodar em segundo plano'
 "#,
     },
@@ -156,12 +152,11 @@ powercfg /setactive $g
         desc: "Desliga animações de janelas e da barra de tarefas, transparência e Aero Peek. A suavização de fontes continua. Vale ao entrar de novo na conta.",
         rec: false,
         ps: r#"
-New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Force | Out-Null
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name VisualFXSetting -Value 3 -Type DWord
-Set-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name MinAnimate -Value '0'
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name TaskbarAnimations -Value 0 -Type DWord
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name EnableTransparency -Value 0 -Type DWord
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\DWM' -Name EnableAeroPeek -Value 0 -Type DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' VisualFXSetting 3 DWord
+Set-Reg 'HKCU:\Control Panel\Desktop\WindowMetrics' MinAnimate '0' String
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' TaskbarAnimations 0 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' EnableTransparency 0 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\DWM' EnableAeroPeek 0 DWord
 'Efeitos visuais ajustados para desempenho'
 "#,
     },
@@ -181,9 +176,8 @@ ipconfig /flushdns | Out-Null
         desc: "Reduz a espera para abrir menus (400 → 100 ms) e o atraso dos apps de inicialização após o login.",
         rec: true,
         ps: r#"
-Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name MenuShowDelay -Value '100'
-New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' -Force | Out-Null
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' -Name StartupDelayInMSec -Value 0 -Type DWord
+Set-Reg 'HKCU:\Control Panel\Desktop' MenuShowDelay '100' String
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' StartupDelayInMSec 0 DWord
 'Atraso dos menus e da inicialização reduzido'
 "#,
     },
@@ -210,13 +204,42 @@ impl Default for Otimizar {
     }
 }
 
+/// What every step starts with.
+#[cfg(any(windows, test))]
+const PROLOGUE: &str = r#"$ErrorActionPreference='SilentlyContinue'
+$ProgressPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+# Writes a registry value, creating the key only if it's missing: on a key that exists, New-Item with Force erases it.
+function Set-Reg($key, $name, $value, $type) {
+    if (-not (Test-Path -Path $key)) { New-Item -Path $key -Force -ErrorAction Stop | Out-Null }
+    Set-ItemProperty -Path $key -Name $name -Value $value -Type $type -ErrorAction Stop
+}
+"#;
+
+#[cfg(any(windows, test))]
+fn script(ps: &str) -> String {
+    format!("{PROLOGUE}try {{\n{ps}\n}} catch {{ 'ERRO|' + $_.Exception.Message }}")
+}
+
+/// Regression: `New-Item -Force` on a registry key that exists erases it, with every value and subkey, before creating it
+/// again. And a refused `Set-ItemProperty` ended in "ajustado".
+#[test]
+fn registry_tweaks_keep_what_was_there() {
+    for (title, ps) in TWEAKS.iter().map(|t| (t.title, t.ps)).chain([("Ponto de restauração", RESTORE)]) {
+        assert!(!ps.contains("New-Item "), "{title}: creates a key by itself");
+        assert!(!ps.contains("Set-ItemProperty "), "{title}: a refused value wouldn't show");
+        assert!(script(ps).starts_with(PROLOGUE));
+    }
+    let helper = PROLOGUE.split_once("function Set-Reg(").expect("no helper").1;
+    let create = helper.split_once("if (-not (Test-Path -Path $key)) { New-Item -Path $key -Force -ErrorAction Stop").expect("creates without looking").1;
+    assert!(create.contains("Set-ItemProperty -Path $key ") && create.matches("-ErrorAction Stop").count() == 1);
+    assert_eq!(PROLOGUE.matches("New-Item -").count(), 1);
+}
+
 /// Runs one PowerShell step; returns its output lines and whether it succeeded.
 #[cfg(windows)]
 fn step(ps: &str) -> (bool, Vec<String>) {
-    let script = format!(
-        "$ErrorActionPreference='SilentlyContinue'\n$ProgressPreference='SilentlyContinue'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\ntry {{\n{ps}\n}} catch {{ 'ERRO|' + $_.Exception.Message }}"
-    );
-    let text = super::run_ps(&script).unwrap_or_else(|| "ERRO|O PowerShell não respondeu".into());
+    let text = super::run_ps(&script(ps)).unwrap_or_else(|| "ERRO|O PowerShell não respondeu".into());
     let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let ok = !lines.iter().any(|l| l.starts_with("ERRO|"));
     (ok, lines.into_iter().map(|l| l.trim_start_matches("ERRO|").to_string()).collect())
