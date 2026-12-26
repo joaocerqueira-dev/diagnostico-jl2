@@ -8,7 +8,8 @@ No Windows:
   Ao abrir, o Windows pede permissao de administrador: ela e necessaria
   para ler a saude dos discos e os sensores de temperatura.
   Se o teste de desempenho nao mostrar a temperatura, clique em
-  "Instalar leitor de temperatura" (precisa de internet uma unica vez).
+  "Instalar leitor de temperatura" (precisa de internet uma unica vez e
+  instala o driver PawnIO, que fica no computador).
 
 Para Windows 7: num PC com Windows 10/11, rode COMPILAR-WINDOWS-7.bat
 (veja o README para o que precisa estar instalado no Windows 7).

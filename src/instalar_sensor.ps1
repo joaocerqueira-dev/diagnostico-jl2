@@ -2,59 +2,71 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# Only the exact file we tested: what comes from here runs as administrator.
+function Download($url, $file, $sha) {
+    Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = 'FichaTecnica' } $url -OutFile $file
+    if ((Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $sha) { throw "o arquivo $(Split-Path $url -Leaf) veio diferente do original e não foi usado. Tente de novo em outra rede." }
+}
+
 try {
-    $dest = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores'
-    $tmp = Join-Path $env:TEMP ('fichatecnica-' + [guid]::NewGuid())
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    # LibreHardwareMonitor (open source, MPL-2.0): the .NET Framework build loads in Windows PowerShell.
-    $rel = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'FichaTecnica' } 'https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest'
-    $zips = @($rel.assets | Where-Object { $_.name -like '*.zip' })
-    $asset = $zips | Where-Object { $_.name -match 'net\.?4' } | Select-Object -First 1
-    # Today it is the one with no mark, next to "LibreHardwareMonitor.NET.10.zip", which only loads in PowerShell 7.
-    if (-not $asset) { $asset = $zips | Where-Object { $_.name -notmatch 'net\.?[5-9]|net\.?[1-3]\d' } | Select-Object -First 1 }
-    if (-not $asset) { throw 'a versão atual do LibreHardwareMonitor não tem um pacote que funcione no PowerShell do Windows.' }
+    # The library is 64-bit; the driver doesn't open before Windows 10 1809 (build 17763).
+    $build = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
+    if (-not [Environment]::Is64BitProcess -or $build -lt 17763) { throw 'ele precisa do Windows 10 (versão 1809) ou mais novo, de 64 bits.' }
+
+    # In Program Files, where only administrators can write: nothing can swap a file between the check and its use.
+    $tmp = Join-Path $env:ProgramFiles ('FichaTecnica-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+
+    # LibreHardwareMonitor (open source, MPL-2.0): this package is the .NET Framework one, which loads in Windows PowerShell.
     $zip = Join-Path $tmp 'lhm.zip'
-    Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = 'FichaTecnica' } $asset.browser_download_url -OutFile $zip
-    Unblock-File -Path $zip
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
-    $lib = Get-ChildItem -Path $tmp -Recurse -Filter 'LibreHardwareMonitorLib.dll' | Select-Object -First 1
-    if (-not $lib) { throw 'O pacote baixado não contém a biblioteca de sensores.' }
+    Download 'https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip' $zip '086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001'
+    Expand-Archive -Path $zip -DestinationPath "$tmp\lhm"
+    $lib = Get-ChildItem -Path "$tmp\lhm" -Recurse -Filter 'LibreHardwareMonitorLib.dll' | Select-Object -First 1
+    if (-not $lib) { throw 'o pacote baixado não contém a biblioteca de sensores.' }
+
+    # PawnIO: the signed driver the library reads the processor through. Never the 2.1.0 that comes inside LibreHardwareMonitor
+    # 0.9.6: it gives a blue screen at every start of Windows 10 1809 to 1909.
+    $tem = $null
+    try { $tem = [version](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO').DisplayVersion } catch { }
+    $setup = $null
+    if (-not $tem -or $tem -lt [version]'2.2.0') {
+        $setup = Join-Path $tmp 'PawnIO_setup.exe'
+        Download 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe' $setup '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
+        $sig = (Get-AuthenticodeSignature -FilePath $setup).Status
+        if ("$sig" -ne 'Valid') { throw "o Windows não aceitou a assinatura do driver PawnIO ($sig)." }
+    }
+
     # Never mix the files of two versions: the old folder goes away whole, or stays whole when one of its files is in use.
+    $dest = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores'
     $velho = "$dest.velho"
     try {
         if (Test-Path $velho) { Remove-Item -Recurse -Force $velho }
         if (Test-Path $dest) { Move-Item -Path $dest -Destination $velho }
     } catch { throw 'o leitor antigo está em uso. Reinicie o computador e tente de novo.' }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item -Path (Join-Path $lib.DirectoryName '*') -Destination $dest -Recurse -Force
-    Get-ChildItem -Path $dest -Recurse -File | Unblock-File
-    Remove-Item -Recurse -Force $velho -ErrorAction SilentlyContinue
-    # Open it here the way temperatura.ps1 does. This locks the installed files, not the temporary ones, until this process ends.
-    $dll = Join-Path $dest 'LibreHardwareMonitorLib.dll'
     try {
-        # The app's .config accepts other versions of its dependencies; PowerShell has no such file, so find them by name.
-        [AppDomain]::CurrentDomain.add_AssemblyResolve([ResolveEventHandler]{
-            param($o, $e)
-            $f = [IO.Path]::Combine($dest, $e.Name.Split(',')[0] + '.dll')
-            if ([IO.File]::Exists($f)) { [Reflection.Assembly]::LoadFrom($f) } else { $null }
-        })
-        [void][Reflection.Assembly]::LoadFrom($dll)
-        $lhm = New-Object LibreHardwareMonitor.Hardware.Computer
-        $lhm.IsCpuEnabled = $true
-        $lhm.IsMotherboardEnabled = $true
-        $lhm.Open()
-        $lhm.Close()
-    } catch { throw "a biblioteca foi baixada, mas não abriu neste Windows ($($_.Exception.Message))" }
-    # Newer versions read the processor through the PawnIO driver; install it when winget exists.
-    $pawn = ''
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        $ErrorActionPreference = 'SilentlyContinue'
-        winget install --id namazso.PawnIO -e --silent --accept-source-agreements --accept-package-agreements | Out-Null
-        $pawn = ' e driver PawnIO'
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Copy-Item -Path (Join-Path $lib.DirectoryName '*') -Destination $dest -Recurse -Force
+        Get-ChildItem -Path $dest -Recurse -File | Unblock-File
+    } catch {
+        $erro = $_
+        Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
+        if (Test-Path $velho) { Move-Item -Path $velho -Destination $dest }
+        throw $erro
     }
-    [Console]::Out.WriteLine("OK|Leitor de temperatura instalado ($($asset.name)$pawn). Rode o teste novamente.")
+    Remove-Item -Recurse -Force $velho -ErrorAction SilentlyContinue
+
+    $reiniciar = ''
+    if ($setup) {
+        $code = (Start-Process -FilePath $setup -ArgumentList '-install', '-silent' -Wait -PassThru).ExitCode
+        if ($code -eq 3010) { $reiniciar = 'REINICIAR' }
+        elseif ($code -eq 1072) { throw 'uma versão antiga do driver PawnIO está em uso. Feche outros programas de temperatura, reinicie o computador e tente de novo.' }
+        elseif ($code -ne 0) { throw "o driver PawnIO não foi instalado (erro $code)." }
+    }
+    # Whether it reads the processor, teste.rs finds out: with temperatura.ps1, in a new process.
+    [Console]::Out.WriteLine("OK|$reiniciar")
 } catch {
-    [Console]::Out.WriteLine("ERRO|Não foi possível instalar o leitor: $($_.Exception.Message)")
+    [Console]::Out.WriteLine("ERRO|Não foi possível instalar o leitor: $($_.Exception.Message -replace '\s+', ' ')")
 } finally {
     if ($tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }

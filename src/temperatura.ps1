@@ -24,7 +24,14 @@ if (Test-Path $dll) {
         $lhm = New-Object LibreHardwareMonitor.Hardware.Computer
         $lhm.IsCpuEnabled = $true
         $lhm.Open()
-    } catch { $lhm = $null }
+        [Console]::Out.WriteLine("lib|$((Get-Item $dll).VersionInfo.FileVersion)")
+        [Console]::Out.WriteLine("pawnio|$([LibreHardwareMonitor.PawnIo.PawnIo]::Version)")
+    } catch {
+        $lhm = $null
+        # On one line, and without the folders: they have the person's name.
+        $m = $_.Exception.GetBaseException().Message -replace '\s+', ' ' -replace '(file:///)?[a-z]:[\\/][^''"<>|]*[\\/]', ''
+        [Console]::Out.WriteLine("liberro|$m")
+    }
 }
 
 # One line for each temperature sensor of the processor. teste.rs chooses among them, by name.

@@ -92,7 +92,7 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 
 
 - Ao abrir, o Windows pede **permissão de administrador**. Ela é necessária para ler os contadores dos discos e os sensores de temperatura.
-- Se o teste de desempenho não mostrar a temperatura, clique em **"Instalar leitor de temperatura"**. Isso instala o LibreHardwareMonitor (gratuito) e precisa de internet uma única vez.
+- Se o teste de desempenho não mostrar a temperatura, clique em **"Instalar leitor de temperatura"** (Windows 10 versão 1809 ou mais novo, 64 bits). O programa baixa o LibreHardwareMonitor, instala o driver assinado PawnIO e só diz "Instalado" depois de ler o processador. Os dois são gratuitos e precisam de internet uma única vez. O driver fica no computador; para tirar, desinstale o PawnIO nos aplicativos do Windows.
 - A análise de saúde do disco pode levar alguns minutos, porque verifica o sistema de arquivos de cada unidade.
 
 ## Estrutura

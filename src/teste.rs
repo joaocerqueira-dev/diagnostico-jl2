@@ -132,15 +132,65 @@ fn cpu_temp_comes_from_the_right_sensor() {
 struct Reader {
     /// The last temperature, when it came and its source.
     now: Option<(Instant, f32, String)>,
+    /// Every sensor in the last round.
+    sensors: Vec<(String, Option<f32>)>,
     /// How many times it went through the sensors.
     rounds: u32,
     ended: bool,
+    /// The library's version, or why it didn't open; None if it isn't installed.
+    lib: Option<Result<String, String>>,
+    /// Version of the installed driver; empty if there is none.
+    pawnio: String,
+}
+
+/// Why there is no temperature. `driver_error` is Windows' code when the driver doesn't open.
+#[cfg(any(windows, test))]
+fn why(r: &Reader, driver_error: impl FnOnce() -> Option<i32>) -> String {
+    if r.ended || r.rounds == 0 {
+        return "O leitor de temperatura não respondeu.".into();
+    }
+    match &r.lib {
+        None => return "O leitor de temperatura não está instalado.".into(),
+        Some(Err(e)) => return format!("O leitor de temperatura não abriu: {e}"),
+        // The library lists the sensors of the processors it knows, even without the driver.
+        Some(Ok(_)) if r.sensors.is_empty() => return "Este processador não é lido por esta versão do leitor.".into(),
+        Some(Ok(_)) => {}
+    }
+    if r.pawnio.is_empty() {
+        return "Falta o driver PawnIO.".into();
+    }
+    match driver_error() {
+        Some(e) => format!("O driver PawnIO está instalado, mas não abriu (erro {e}). Reinicie o computador. Se continuar, veja se o antivírus ou o anti-cheat de um jogo bloqueou o driver."),
+        None => "O sensor do processador não respondeu.".into(),
+    }
+}
+
+/// The driver's own door, the one the library knocks on.
+#[cfg(windows)]
+fn driver_error() -> Option<i32> {
+    std::fs::OpenOptions::new().read(true).write(true).open(r"\\?\GLOBALROOT\Device\PawnIO").err().map(|e| e.raw_os_error().unwrap_or(-1))
+}
+
+/// What the person reads after the installer: "instalado" only with the processor's temperature in hand.
+#[cfg(any(windows, test))]
+fn installed(out: &str, check: impl FnOnce() -> Result<(f32, String), String>) -> String {
+    let restart = match out.lines().rev().find_map(|l| l.trim().split_once('|')) {
+        Some(("OK", r)) => r == "REINICIAR",
+        Some(("ERRO", e)) => return e.into(),
+        _ => return "Não foi possível instalar o leitor (sem resposta).".into(),
+    };
+    match check() {
+        Ok((t, src)) => format!("Instalado. Processador agora: {t:.0} °C {}. Rode o teste novamente.", src.trim_start_matches("sensor do processador ")),
+        Err(_) if restart => "Reinicie o computador para terminar de instalar o driver PawnIO e rode o teste novamente.".into(),
+        Err(why) => format!("O leitor foi baixado, mas ainda não lê o processador. {why}"),
+    }
 }
 
 #[cfg(any(windows, test))]
 type Latest = Arc<Mutex<Reader>>;
 
-/// Keeps `latest` up to date with what the reader script prints, until it ends. A round is a "t|name|°C" line for each
+/// Keeps `latest` up to date with what the reader script prints, until it ends. First "lib|", "liberro|" and "pawnio|", if
+/// there is a library; then the rounds. A round is a "t|name|°C" line for each
 /// sensor of the processor (no number: no reading) and a "." at the end.
 #[cfg(any(windows, test))]
 fn follow_readings(out: impl std::io::Read, latest: &Latest) {
@@ -152,7 +202,13 @@ fn follow_readings(out: impl std::io::Read, latest: &Latest) {
             let mut l = latest.lock().unwrap();
             l.now = cpu_temp(&round).map(|(t, name)| (Instant::now(), t, format!("sensor do processador ({name})")));
             l.rounds += 1;
-            round.clear();
+            l.sensors = std::mem::take(&mut round);
+        } else if let Some(v) = line.strip_prefix("lib|") {
+            latest.lock().unwrap().lib = Some(Ok(v.into()));
+        } else if let Some(e) = line.strip_prefix("liberro|") {
+            latest.lock().unwrap().lib = Some(Err(e.into()));
+        } else if let Some(v) = line.strip_prefix("pawnio|") {
+            latest.lock().unwrap().pawnio = v.into();
         } else if let Some((name, t)) = line.strip_prefix("t|").and_then(|l| l.rsplit_once('|')) {
             round.push((name.to_string(), t.parse().ok()));
         }
@@ -190,6 +246,38 @@ fn an_old_reading_is_not_the_current_temperature() {
     follow_readings(&b"t|CPU Package|98.0\r\n.\r\n"[..], &latest);
     assert_eq!(current(&latest, Instant::now()), None);
     assert!(latest.lock().unwrap().ended);
+}
+
+/// Regression: every failure was silent, and the installer said "instalado" with nothing reading the processor.
+#[test]
+fn installed_means_the_processor_was_read() {
+    let reader = |out: &str| {
+        let latest = Latest::default();
+        follow_readings(out.as_bytes(), &latest);
+        let mut l = latest.lock().unwrap();
+        l.ended = false; // still open
+        std::mem::take(&mut *l)
+    };
+    let said = |out: &str, driver: Option<i32>| why(&reader(out), || driver);
+    let lib = "lib|0.9.6.0\r\npawnio|2.2.0\r\n";
+    assert_eq!(said(".\r\n", None), "O leitor de temperatura não está instalado.");
+    assert_eq!(said("liberro|Não foi possível carregar 'HidSharp.dll'\r\n.\r\n", None), "O leitor de temperatura não abriu: Não foi possível carregar 'HidSharp.dll'");
+    assert_eq!(said("lib|0.9.6.0\r\npawnio|\r\nt|Core (Tctl/Tdie)|0.0\r\n.\r\n", Some(2)), "Falta o driver PawnIO.");
+    assert!(said(&format!("{lib}t|CPU Package|\r\n.\r\n"), Some(5)).contains("não abriu (erro 5). Reinicie"));
+    assert_eq!(said(&format!("{lib}t|CPU Package|\r\n.\r\n"), None), "O sensor do processador não respondeu.");
+    // No driver helps a processor the library doesn't know.
+    assert_eq!(said("lib|0.9.6.0\r\npawnio|\r\n.\r\n", Some(2)), "Este processador não é lido por esta versão do leitor.");
+    assert_eq!(said(lib, None), "O leitor de temperatura não respondeu.");
+    assert_eq!(why(&Reader { ended: true, ..reader(&format!("{lib}t|CPU Package|50.0\r\n.\r\n")) }, || None), "O leitor de temperatura não respondeu.");
+
+    let ok = || Ok((47.4, "sensor do processador (CPU Package)".to_string()));
+    let no = || Err("Falta o driver PawnIO.".to_string());
+    assert_eq!(installed("OK|\r\n", ok), "Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.");
+    assert_eq!(installed("OK|REINICIAR\r\n", ok), "Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.");
+    assert_eq!(installed("OK|\r\n", no), "O leitor foi baixado, mas ainda não lê o processador. Falta o driver PawnIO.");
+    assert!(installed("OK|REINICIAR\r\n", no).starts_with("Reinicie o computador"));
+    assert_eq!(installed("ERRO|Não foi possível instalar o leitor: sem rede\r\n", || panic!("nothing to check")), "Não foi possível instalar o leitor: sem rede");
+    assert!(installed("", || panic!("nothing to check")).contains("sem resposta"));
 }
 
 /// Each round stands alone, and only counts when it is whole.
@@ -258,6 +346,13 @@ impl Thermo {
     #[cfg(windows)]
     fn read(&mut self) -> Option<(f32, String)> {
         current(&self.latest, Instant::now())
+    }
+    /// Opens a new reader, as the next test will, and tries to read the processor.
+    #[cfg(windows)]
+    fn check() -> Result<(f32, String), String> {
+        let mut thermo = Self::new();
+        wait_reader(&AtomicBool::new(false), 2 * OPENING, || thermo.ready());
+        thermo.read().ok_or_else(|| why(&thermo.latest.lock().unwrap(), driver_error))
     }
 
     #[cfg(not(windows))]
@@ -548,7 +643,8 @@ impl Teste {
                     .add(tema::danger("stop", "Parar"))
                     .clicked();
             } else {
-                go = ui.add(if self.started.is_some() { tema::primary("rotate-right", "Testar novamente") } else { tema::primary("play", "Iniciar teste") }).clicked();
+                // A test would hold the files the installer replaces.
+                go = ui.add_enabled(self.install_rx.is_none(), if self.started.is_some() { tema::primary("rotate-right", "Testar novamente") } else { tema::primary("play", "Iniciar teste") }).clicked();
             }
             ui.add_enabled_ui(!self.running, |ui| {
                 for m in [10, 3, 1] {
@@ -562,6 +658,7 @@ impl Teste {
         if go {
             self.stop = Default::default();
             self.shared = Default::default();
+            self.install_msg.clear();
             self.started = Some(Instant::now());
             self.running = true;
             let (m, st, s, c) = (self.minutes, self.stop.clone(), self.shared.clone(), ui.ctx().clone());
@@ -666,7 +763,7 @@ impl Teste {
 
 #[cfg(windows)]
 impl Teste {
-    /// Downloads the open-source LibreHardwareMonitor library (and PawnIO driver) used to read the CPU sensor.
+    /// Installs the open-source LibreHardwareMonitor library and PawnIO driver, used to read the CPU sensor, and tries them.
     fn installer(&mut self, ui: &mut egui::Ui) {
         if let Some(m) = self.install_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.install_msg = m;
@@ -679,17 +776,16 @@ impl Teste {
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let out = super::run_ps(include_str!("instalar_sensor.ps1")).unwrap_or_default();
-                    let msg = out.lines().rev().find(|l| l.contains('|')).map(|l| l.split_once('|').unwrap().1.trim().to_string());
-                    let _ = tx.send(msg.unwrap_or("Não foi possível instalar o leitor (sem resposta).".into()));
+                    let _ = tx.send(installed(&out, Thermo::check));
                     ctx.request_repaint();
                 });
                 self.install_rx = Some(rx);
             }
             if busy {
                 ui.spinner();
-                ui.label("Baixando o leitor de sensores (LibreHardwareMonitor, gratuito)...");
+                ui.label("Baixando, instalando e testando o leitor de temperatura...");
             } else if self.install_msg.is_empty() {
-                ui.label(egui::RichText::new("Baixa da internet um leitor gratuito de sensores (precisa de internet, uma única vez).").weak());
+                ui.label(egui::RichText::new("Baixa da internet o LibreHardwareMonitor e instala o driver PawnIO, que fica no computador. Os dois são gratuitos.").weak());
             } else {
                 ui.label(&self.install_msg);
             }
@@ -726,57 +822,38 @@ fn chart(ui: &mut egui::Ui, s: &[Sample]) {
     p.text(rect.right_top() + egui::vec2(-170.0, 10.0), egui::Align2::RIGHT_TOP, "● temperatura", f, tema::c().danger);
 }
 
-/// PowerShell's `-match`, only for what the installer's filters use: literals, `\.`, `\d`, `[a-z]`, `?` and `|`.
-#[cfg(test)]
-fn ps_match(name: &str, pattern: &str) -> bool {
-    fn here(s: &[u8], p: &[u8]) -> bool {
-        let one = |ok: fn(u8, &[u8]) -> bool, len: usize| {
-            let hit = s.first().is_some_and(|c| ok(c.to_ascii_lowercase(), p));
-            let optional = p.get(len) == Some(&b'?');
-            hit && here(&s[1..], &p[len + optional as usize..]) || optional && here(s, &p[len + 1..])
-        };
-        match p {
-            [] => true,
-            [b'\\', b'd', ..] => one(|c, _| c.is_ascii_digit(), 2),
-            [b'\\', b'.', ..] => one(|c, _| c == b'.', 2),
-            [b'[', _, b'-', _, b']', ..] => one(|c, p| (p[1]..=p[3]).contains(&c), 5),
-            [c, ..] => {
-                assert!(c.is_ascii_alphanumeric(), "the test can't read this filter");
-                one(|c, p| c == p[0], 1)
-            }
-        }
-    }
-    pattern.split('|').any(|p| (0..=name.len()).any(|i| here(&name.as_bytes()[i..], p.as_bytes())))
-}
-
-/// Regression: the installer took the .NET 10 package, which Windows PowerShell can't load, and said "instalado".
+/// The installer runs what it downloads as administrator, so it only takes the exact files we tested.
 #[test]
-fn installer_takes_the_net_framework_package() {
+fn installer_checks_before_it_runs() {
     let s = include_str!("instalar_sensor.ps1");
-    let filter = |op: &str| s.split_once(&format!("$_.name {op} '")).unwrap().1.split_once('\'').unwrap().0;
-    let (framework, modern) = (filter("-match"), filter("-notmatch"));
-    let pick = |names: &[&'static str]| names.iter().find(|n| ps_match(n, framework)).or(names.iter().find(|n| !ps_match(n, modern))).copied();
-    // Release v0.9.6, in the order GitHub lists it.
-    assert_eq!(pick(&["LibreHardwareMonitor.NET.10.zip", "LibreHardwareMonitor.zip"]), Some("LibreHardwareMonitor.zip"));
-    // Other ways of naming the same two.
-    assert_eq!(pick(&["LibreHardwareMonitor.zip", "LibreHardwareMonitor-net472.zip"]), Some("LibreHardwareMonitor-net472.zip"));
-    assert_eq!(pick(&["LibreHardwareMonitor-net10.0.zip", "LibreHardwareMonitor.NET.4.7.2.zip"]), Some("LibreHardwareMonitor.NET.4.7.2.zip"));
-    // Nothing fits: an error, never the first one that shows up.
-    assert_eq!(pick(&["LibreHardwareMonitor.NET.10.zip", "LibreHardwareMonitor-net8.0.zip", "LibreHardwareMonitor.NET.9.zip"]), None);
-    assert_eq!(s.matches("$asset = ").count(), 2);
-    assert!(s.contains("if (-not $asset) { throw "));
-}
-
-/// The program only says "instalado" after loading the library where it was installed, as the reader does.
-#[test]
-fn installer_says_ok_only_after_loading() {
-    let mut rest = include_str!("instalar_sensor.ps1");
-    // In this order: unpack, put the old version aside, copy, resolve dependencies, load, open, answer.
-    for step in ["Expand-Archive ", "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "add_AssemblyResolve(", "::LoadFrom($dll)", "New-Object LibreHardwareMonitor.Hardware.Computer", ".Open()", "\"OK|", "\"ERRO|"] {
+    let mut rest = s;
+    // In this order: how it downloads, the right Windows, signature, old version aside, copy (or bring it back), driver, answer.
+    for step in [
+        "Get-FileHash -Algorithm SHA256", "throw", "Is64BitProcess", "17763", "throw", "$env:ProgramFiles", "Get-AuthenticodeSignature", "-ne 'Valid'", "throw",
+        "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "Move-Item -Path $velho -Destination $dest", "'-install', '-silent'", "3010", "1072", "throw", "\"OK|", "\"ERRO|",
+    ] {
         rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
     }
-    let reader = include_str!("temperatura.ps1");
-    assert!(reader.find("add_AssemblyResolve(").unwrap() < reader.find("::LoadFrom($dll)").unwrap());
+    // Fixed versions with their hashes (GitHub API). Nothing of "latest", winget or a folder other programs can write to.
+    for (file, sha) in [
+        ("https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip", "086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001"),
+        ("https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe", "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"),
+    ] {
+        let line = s.lines().find(|l| l.contains(file)).expect(file);
+        assert!(line.trim_start().starts_with("Download ") && line.contains(sha), "{line}");
+    }
+    assert_eq!(s.matches("Invoke-WebRequest").count(), 1);
+    for no in ["latest", "winget", "$env:TEMP"] {
+        assert!(!s.contains(no), "{no}");
+    }
+}
+
+/// Windows doesn't start a command line with more than 32,767 characters.
+#[test]
+fn scripts_fit_in_the_command_line() {
+    for s in [reader_script(), include_str!("instalar_sensor.ps1").to_string()] {
+        assert!(s.encode_utf16().count() * 8 / 3 < 32_000, "{}", &s[..40]);
+    }
 }
 
 /// What the tab shows for this test.
@@ -917,6 +994,8 @@ fn reader_only_lists_the_processors_sensors() {
     for no in ["Acpi", "ThermalZone", "IsMotherboardEnabled", "-Maximum"] {
         assert!(!s.contains(no), "{no}");
     }
+    // The library only loads with its dependencies found by name.
+    assert!(s.find("add_AssemblyResolve(").unwrap() < s.find("::LoadFrom($dll)").unwrap());
 }
 
 /// Regression: the notice and the "Instalar leitor" button only came when not a single sample had a temperature.
