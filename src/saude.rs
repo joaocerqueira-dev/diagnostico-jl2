@@ -144,3 +144,57 @@ impl Saude {
         });
     }
 }
+
+/// Evaluates an `-or` chain of the script with these values. A variable with no value is $null, unless the script
+/// defines it as another chain in parentheses.
+#[cfg(test)]
+fn holds(script: &str, chain: &str, vars: &[(&str, &str)]) -> bool {
+    let val = |n: &str| vars.iter().find(|v| v.0 == n).map(|v| v.1);
+    chain.split(" -or ").any(|t| {
+        let t = t.trim().trim_matches(['(', ')']);
+        if let Some(n) = t.strip_prefix("$null -ne ") {
+            val(n).is_some()
+        } else if let Some((n, s)) = t.split_once(" -eq ") {
+            val(n) == Some(s.trim_matches('\''))
+        } else if let Some(n) = t.strip_suffix(" -gt 0") {
+            val(n).is_some_and(|v| v != "0")
+        } else {
+            assert!(t.starts_with('$') && !t.contains(' '), "the test can't read: {t}");
+            let def = script.lines().find_map(|l| l.trim().strip_prefix(&format!("{t} = (")));
+            val(t).is_some_and(|v| v != "0") || def.is_some_and(|d| holds(script, d, vars))
+        }
+    })
+}
+
+/// Regression: USB, RAID and virtual disks, or any disk without administrator, were "Boa" with nothing read.
+#[test]
+fn a_disk_is_only_good_when_it_was_read() {
+    let s = include_str!("saude.ps1");
+    // The condition of the branch that finds nothing wrong.
+    let before = s.split_once("'nenhum problema encontrado'").unwrap().0;
+    let cond = before.rsplit_once("if (").unwrap().1.split_once(") {").unwrap().0;
+    let good = |vars: &[(&str, &str)]| holds(s, cond, &[&[("$estado", "Healthy"), ("$dd.Status", "OK")], vars].concat());
+    assert!(!good(&[]), "nothing read");
+    assert!(!good(&[("$wear", "0")]), "a zero proves nothing");
+    for read in ["$realoc", "$pend", "$errLeit", "$errEscr", "$pf"] {
+        assert!(good(&[(read, "0")]), "{read}");
+    }
+    for nvme in ["$horas", "$temp", "$wear"] {
+        assert!(good(&[(nvme, "3")]), "{nvme}");
+    }
+    // No other place gives a "Boa".
+    assert_eq!(s.matches("$sit = 'Boa'").count(), 1);
+    assert!(before.ends_with("{ $sit = 'Boa'; $motivos = @("));
+    let p = super::tema::c();
+    assert!(super::tema::status_color("Não informado") == Some(p.muted) && p.muted != p.success);
+}
+
+/// Regression: hard disks report Wear 0, shown as "Vida útil restante (SSD): 100%".
+#[test]
+fn hard_disks_have_no_wear() {
+    let s = include_str!("saude.ps1");
+    // The only place that reads it already knows the type, and leaves out hard disks.
+    let (before, after) = s.split_once("$rc.Wear").unwrap();
+    assert!(before.contains("$tipo = switch") && before.ends_with("$wear = if ($tipo -ne 'HD') { "));
+    assert!(!after.contains("$rc.Wear"));
+}

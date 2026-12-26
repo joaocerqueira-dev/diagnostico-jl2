@@ -46,13 +46,16 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $temp = if ($rc.Temperature) { $rc.Temperature } elseif ($at[194]) { $at[194] % 256 } else { $null }
         $errLeit = $rc.ReadErrorsUncorrected
         $errEscr = $rc.WriteErrorsUncorrected
-        $wear = $rc.Wear
+        $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
+        $wear = if ($tipo -ne 'HD') { $rc.Wear } else { $null }  # hard disks always report 0
         $estado = [string]$d.HealthStatus
 
         $ruins = [uint64]0; foreach ($n in $realoc, $pend, $incorr, $errLeit, $errEscr) { if ($n) { $ruins += $n } }
         $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
+        # Did the disk itself say anything about its health? Zero hours, degrees or wear is what a silent disk reports.
+        $leu = ($sabe -or $null -ne $pf -or $horas -gt 0 -or $temp -gt 0 -or $wear -gt 0)
 
-        $sit = 'Boa'
+        $sit = 'Não informado'
         $motivos = @()
         if ($pf.PredictFailure -or $dd.Status -eq 'Pred Fail') { $sit = 'Ruim'; $motivos += 'o próprio disco prevê falha (SMART)' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
@@ -64,11 +67,14 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
             if ($crc -gt 0) { $sit = 'Atenção'; $motivos += 'erros de comunicação (verifique o cabo SATA)' }
         }
         if (-not $motivos.Count) {
-            if ($sabe -or $estado -eq 'Healthy' -or $dd.Status -eq 'OK') { $motivos = @('nenhum problema encontrado') }
-            else { $sit = 'Não informado'; $motivos = @('o disco não informou seus contadores de saúde') }
+            if ($leu) { $sit = 'Boa'; $motivos = @('nenhum problema encontrado') }
+            else {
+                $motivos = @('o disco não informou seus contadores de saúde, então não dá para garantir que ele está bom')
+                if ($estado -eq 'Healthy' -or $dd.Status -eq 'OK') { $motivos = @('o Windows não acusa defeito, mas ' + $motivos[0]) }
+                if (-not $admin) { $motivos += 'abra o programa como administrador para tentar ler' }
+            }
         }
 
-        $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
         $estadoPt = switch ($estado) { 'Healthy' { 'Saudável' } 'Warning' { 'Alerta' } 'Unhealthy' { 'Com defeito' } default { [string]$dd.Status } }
 
         Sec ('Disco {0} - {1}' -f $i, $dd.Model) @(
@@ -82,7 +88,7 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
             KV 'Erros de leitura não corrigidos' $errLeit
             KV 'Erros de escrita não corrigidos' $errEscr
             KV 'Erros de cabo / comunicação' $crc
-            KV 'Vida útil restante (SSD)' $(if ($null -ne $wear) { '{0}%' -f (100 - $wear) })
+            KV 'Vida útil restante (SSD)' $(if ($wear -gt 0 -or ($null -ne $wear -and $tipo -and $leu)) { '{0}%' -f (100 - $wear) })
             KV 'Temperatura do disco' $(if ($temp) { '{0} °C' -f $temp })
             KV 'Horas ligado' $(if ($horas) { '{0:N0} h' -f $horas })
             KV 'Capacidade' (GB $dd.Size)
