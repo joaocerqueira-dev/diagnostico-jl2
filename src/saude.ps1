@@ -17,7 +17,8 @@ foreach ($p in @(Get-PhysicalDisk)) { $pdisks[[string]$p.DeviceId] = $p }
 function SmartAttrs($bytes) {
     $a = @{}
     if (-not $bytes) { return $a }
-    for ($o = 2; $o + 12 -le $bytes.Count; $o += 12) {
+    # 30 entries of 12 bytes; what comes after them (test times, vendor data) isn't an attribute.
+    for ($o = 2; $o + 12 -le 362; $o += 12) {
         $id = [int]$bytes[$o]
         if ($id -eq 0) { continue }
         [uint64]$raw = 0

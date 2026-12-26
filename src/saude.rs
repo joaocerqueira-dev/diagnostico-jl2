@@ -250,3 +250,27 @@ fn life_left_needs_a_reading() {
     // An unknown type may be a hard disk; and a zero with nothing else read isn't "100%".
     assert!(!shown("", "0", "40") && !shown("SSD", "0", "0"));
 }
+
+/// The attributes `SmartAttrs` finds in this block, walking it the way the script does.
+#[cfg(test)]
+fn smart_attrs(block: &[u8; 512]) -> std::collections::HashMap<u8, u64> {
+    let s = include_str!("saude.ps1");
+    let last = s.split_once("for ($o = 2; $o + 12 -le ").unwrap().1.split_once("; $o += 12)").unwrap().0;
+    let end = last.parse().unwrap_or(block.len()); // "$bytes.Count"
+    let mut found = std::collections::HashMap::new();
+    for o in (2..).step_by(12).take_while(|o| o + 12 <= end).filter(|&o| block[o] != 0) {
+        found.insert(block[o], (0..6).rev().fold(0, |raw, b| raw * 256 + block[o + 5 + b] as u64));
+    }
+    found
+}
+
+/// Regression: the bytes after the 30 entries were read as attributes too. A drive whose byte 374 is 5 (minutes of a
+/// self-test, common in WD) had its 37 reallocated sectors replaced by zero and was "Boa".
+#[test]
+fn smart_table_ends_after_thirty_entries() {
+    let mut block = [0; 512];
+    block[2..14].copy_from_slice(&[5, 51, 0, 199, 199, 37, 0, 0, 0, 0, 0, 0]);
+    block[350..362].copy_from_slice(&[197, 50, 0, 200, 200, 2, 0, 0, 0, 0, 0, 0]); // the 30th entry
+    block[374] = 5;
+    assert_eq!(smart_attrs(&block), [(5, 37), (197, 2)].into());
+}
