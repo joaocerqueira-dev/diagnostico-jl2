@@ -57,6 +57,9 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $rc = if ($d) { $d | Get-StorageReliabilityCounter } else { $null }
 
         $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
+        # The drive's own health log (NVMe), read by the program (nvme.rs). Without it these are all empty.
+        $crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = $Nvme[[int]$dd.Index]
+        if ($null -ne $crit) { $tipo = 'SSD NVMe' }
         # SSD makers give 187, 197 and 198 other meanings (reads done, a flag that comes and goes). An unknown type counts as a hard disk.
         $hd = $tipo -notlike 'SSD*'
         $realoc = Conta $at[5]
@@ -65,9 +68,9 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $incorr = if ($hd) { @((Conta $at[198]), (Conta $at[187]) | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0] }
         $crc = if ($hd -or $dd.Model -notmatch 'OCZ') { $at[199] }  # there it's the data written
         # The drive's own count (24 bits) first: the one of Windows stops at 65535. More than 23 years, as old as SATA, isn't in hours.
-        $horas = if ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }
+        $horas = if ($hLog) { $hLog } elseif ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }
         if ($horas -gt 201480) { $horas = $null }
-        $temp = @($rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]
+        $temp = @($tLog, $rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]
         $errLeit = $rc.ReadErrorsUncorrected
         $errEscr = $rc.WriteErrorsUncorrected
         $wear = if ($tipo -ne 'HD') { $rc.Wear } else { $null }  # hard disks always report 0
@@ -83,12 +86,15 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         }
         if ($vida -gt 100) { $vida = $null }
         if ($null -ne $vida) { $wear = 100 - $vida }
+        if ($null -ne $uso) { $wear = $uso }
+        if ($wear -gt 100) { $wear = 100 }  # it goes on counting after the promised life
+        $falta = if ($limite -ge 1 -and $limite -le 100) { $limite - $reserva }
         $estado = [string]$d.HealthStatus
         $nomes = @{ 5 = 'setores realocados' }
         if ($hd) { $nomes += @{ 1 = 'erros de leitura'; 3 = 'tempo de partida'; 7 = 'erros de posicionamento'; 10 = 'falhas ao girar'; 187 = 'erros não corrigidos'; 197 = 'setores pendentes'; 198 = 'setores incorrigíveis' } }
         $abaixo = @(Abaixo $sm.VendorSpecific $lm.VendorSpecific | ForEach-Object { if ($nomes[$_]) { $nomes[$_] } else { "atributo $_" } }) -join ', '
 
-        $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $incorr) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
+        $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $incorr) -or ($null -ne $errLeit) -or ($null -ne $errEscr) -or ($null -ne $erros)
         # Did the disk itself say anything about its health? Zero hours, degrees or wear is what a silent disk reports.
         $leu = ($sabe -or $null -ne $pf -or $horas -gt 0 -or $temp -gt 0 -or $wear -gt 0)
 
@@ -99,11 +105,17 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         if ($dd.Status -eq 'Error') { $sit = 'Ruim'; $motivos += 'o Windows informa erro no disco' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
         if ($vida -eq 0) { $sit = 'Ruim'; $motivos += 'a vida útil do SSD acabou' }
+        if ($crit -band 1 -or $falta -gt 0) { $sit = 'Ruim'; $motivos += 'a reserva de blocos bons do SSD está no fim' }
+        if ($crit -band 4) { $sit = 'Ruim'; $motivos += 'o SSD avisa que não está mais confiável' }
+        if ($crit -band 8) { $sit = 'Ruim'; $motivos += 'o SSD travou a gravação e só aceita leitura' }
+        if ($crit -band 16) { $sit = 'Ruim'; $motivos += 'falhou a proteção do SSD contra queda de energia' }
         if ($sit -ne 'Ruim') {
             if ($pend -gt 0) { $sit = 'Atenção'; $motivos += 'há setores que o disco não consegue ler' }
-            if ($incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Atenção'; $motivos += 'houve erros que o disco não conseguiu corrigir' }
+            if ($incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0 -or $erros -gt 0) { $sit = 'Atenção'; $motivos += 'houve erros que o disco não conseguiu corrigir' }
             if ($hd -and $realoc -gt 0) { $sit = 'Atenção'; $motivos += 'o disco já substituiu setores defeituosos' }
+            if ($falta -eq 0 -and $limite -ne 100) { $sit = 'Atenção'; $motivos += 'a reserva de blocos bons do SSD chegou ao limite' }
             if ($motivos.Count) { $motivos += 'faça backup agora' }
+            if ($crit -band 2) { $sit = 'Atenção'; $motivos += 'o SSD está fora da temperatura segura (veja a ventilação)' }
             if ($wear -ge 90) { $sit = 'Atenção'; $motivos += 'o SSD está perto do fim da vida útil' }
             if ($estado -eq 'Warning') { $sit = 'Atenção'; $motivos += 'o Windows emitiu um alerta para o disco' }
             if ($dd.Status -eq 'Degraded' -or $dd.Status -eq 'Stressed') { $sit = 'Atenção'; $motivos += 'o Windows informa que o disco não está funcionando normalmente' }
@@ -133,6 +145,13 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
             KV 'Vida útil restante (SSD)' $(if ($wear -gt 0 -or ($null -ne $wear -and $tipo -and $leu)) { '{0}%' -f (100 - $wear) })
             KV 'Temperatura do disco' $(if ($temp) { '{0} °C' -f $temp })
             KV 'Horas ligado' $(if ($horas) { '{0:N0} h' -f $horas })
+            if ($null -ne $crit) {
+                KV 'Vezes ligado' ('{0:N0}' -f $vezes)
+                KV 'Total gravado' ('{0:N2} TB' -f ([double]$grav * 5.12e-7))
+                KV 'Reserva do SSD' $(if ($null -ne $falta) { "$reserva% (limite $limite%)" } else { "$reserva%" })
+                KV 'Erros de mídia' $erros
+                KV 'Desligamentos inesperados' ('{0:N0}' -f $quedas)
+            }
             KV 'Capacidade' (GB $dd.Size)
             KV 'Estado no Windows' $estadoPt
         )

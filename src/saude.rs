@@ -10,9 +10,15 @@ pub struct Report {
     pub s: Vec<Section>,
 }
 
+/// `saude.ps1` with its parameter.
+#[cfg(any(windows, test))]
+fn script(nvme: &[(u32, super::nvme::Health)]) -> String {
+    format!("{}\n{}", super::nvme::table(nvme), include_str!("saude.ps1"))
+}
+
 #[cfg(windows)]
 fn analyse() -> Report {
-    let out = super::ps_command(include_str!("saude.ps1")).output();
+    let out = super::ps_command(&script(&super::nvme::read_all())).output();
     let (stdout, stderr) = match &out {
         Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned()),
         Err(e) => (String::new(), e.to_string()),
@@ -161,6 +167,10 @@ fn holds(script: &str, cond: &str, vars: &[(&str, &str)]) -> bool {
             num(n) > x.parse().unwrap()
         } else if let Some((n, x)) = t.split_once(" -ge ") {
             num(n) >= x.parse().unwrap()
+        } else if let Some((n, x)) = t.split_once(" -ne ") {
+            num(n) != x.parse::<f64>().unwrap()
+        } else if let Some((n, x)) = t.split_once(" -band ") {
+            num(n) as u64 & x.parse::<u64>().unwrap() != 0
         } else {
             assert!(t.starts_with('$') && !t.contains(' '), "the test can't read: {t}");
             let def = script.lines().find_map(|l| l.trim().strip_prefix(&format!("{t} = (")));
@@ -180,7 +190,7 @@ fn a_disk_is_only_good_when_it_was_read() {
     let good = |vars: &[(&str, &str)]| holds(s, cond, &[&[("$estado", "Healthy"), ("$dd.Status", "OK")], vars].concat());
     assert!(!good(&[]), "nothing read");
     assert!(!good(&[("$wear", "0")]), "a zero proves nothing");
-    for read in ["$realoc", "$pend", "$incorr", "$errLeit", "$errEscr", "$pf"] {
+    for read in ["$realoc", "$pend", "$incorr", "$errLeit", "$errEscr", "$erros", "$pf"] {
         assert!(good(&[(read, "0")]), "{read}");
     }
     for nvme in ["$horas", "$temp", "$wear"] {
@@ -315,9 +325,9 @@ fn a_value_below_the_makers_limit_is_bad() {
 #[test]
 fn hours_and_temperature_come_from_the_drive() {
     let s = include_str!("saude.ps1");
-    assert!(s.contains("$horas = if ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }"));
+    assert!(s.contains("$horas = if ($hLog) { $hLog } elseif ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }"));
     assert!(s.contains("if ($horas -gt 201480) { $horas = $null }"));
-    assert!(s.contains("$temp = @($rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]"));
+    assert!(s.contains("$temp = @($tLog, $rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]"));
 }
 
 /// The life left in a SATA SSD, from the attribute of its maker and only when Windows says nothing.
@@ -359,4 +369,33 @@ fn sata_life_left_depends_on_the_maker() {
     }
     assert!(block.contains("if ($vida -gt 100) { $vida = $null }"));
     assert_eq!([verdict(&[("$vida", "0")]), verdict(&[("$vida", "1")]), verdict(&[])], ["Ruim", "", ""]);
+}
+
+/// What the health log of an NVMe drive says decides, where Windows only gave wear, temperature and hours.
+#[test]
+fn nvme_log_gives_the_verdict() {
+    let s = include_str!("saude.ps1");
+    // The numbers in the order of `nvme::Health`; with no log all are $null, and what Windows knows stays.
+    assert!(s.contains("$crit, $tLog, $reserva, $limite, $uso, $grav, $vezes, $hLog, $quedas, $erros = $Nvme[[int]$dd.Index]"));
+    assert!(s.contains("if ($null -ne $crit) { $tipo = 'SSD NVMe' }"));
+    // The life used may pass 100%: nothing is left then, never less than nothing.
+    let shown = s.split_once("if ($null -ne $uso) { $wear = $uso }\n").unwrap().1;
+    assert!(shown.trim_start().starts_with("if ($wear -gt 100) { $wear = 100 }") && !shown.contains("; $wear = "));
+    assert!(s.contains("$falta = if ($limite -ge 1 -and $limite -le 100) { $limite - $reserva }"));
+    for (bits, sit) in [("1", "Ruim"), ("4", "Ruim"), ("8", "Ruim"), ("16", "Ruim"), ("2", "Atenção"), ("6", "Ruim"), ("0", ""), ("32", "")] {
+        assert_eq!(verdict(&[("$crit", bits)]), sit, "warning bits {bits}");
+    }
+    let spare = |falta: &'static str, limite: &'static str| verdict(&[("$crit", "0"), ("$falta", falta), ("$limite", limite)]);
+    assert_eq!((spare("-90", "10"), spare("0", "10"), spare("1", "10"), spare("0", "100")), ("", "Atenção", "Ruim", ""));
+    assert_eq!((verdict(&[("$erros", "0")]), verdict(&[("$erros", "2")])), ("", "Atenção"));
+}
+
+/// Windows refuses to start a program whose command line passes 32,767 characters.
+#[test]
+fn the_script_fits_in_the_command_line() {
+    let worst = [255, 65535 - 273, 255, 255, 255, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+    let disks: Vec<_> = (16..32).map(|n| (n, worst)).collect();
+    let utf16: Vec<u8> = super::lean(&script(&disks)).encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let line = "\"powershell\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ".len() + super::b64(&utf16).len();
+    assert!(line < 32_767, "{line}");
 }

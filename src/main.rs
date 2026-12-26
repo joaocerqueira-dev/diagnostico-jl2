@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, test))]
+mod nvme;
 mod otimizar;
 mod pdf;
 mod saude;
