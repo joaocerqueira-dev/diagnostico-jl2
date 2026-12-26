@@ -60,10 +60,13 @@ try {
 
     $reiniciar = ''
     if ($setup) {
-        $code = (Start-Process -FilePath $setup -ArgumentList '-install', '-silent' -Wait -PassThru).ExitCode
-        if ($code -eq 3010) { $reiniciar = 'REINICIAR' }
-        elseif ($code -eq 1072) { throw 'uma versão antiga do driver PawnIO está em uso. Feche outros programas de temperatura, reinicie o computador e tente de novo.' }
-        elseif ($code -ne 0) { throw "o driver PawnIO não foi instalado (erro $code)." }
+        $p = Start-Process -FilePath $setup -ArgumentList '-install', '-silent' -PassThru
+        $null = $p.Handle # without it, ExitCode comes back empty
+        # Never killed: a driver installed by half is worse than waiting.
+        if (-not $p.WaitForExit(180000)) { throw 'o driver PawnIO está demorando demais para instalar. Reinicie o computador e tente de novo.' }
+        if ($p.ExitCode -eq 3010) { $reiniciar = 'REINICIAR' }
+        elseif ($p.ExitCode -eq 1072) { throw 'uma versão antiga do driver PawnIO está em uso. Feche outros programas de temperatura, reinicie o computador e tente de novo.' }
+        elseif ($p.ExitCode -ne 0) { throw "o driver PawnIO não foi instalado (erro $($p.ExitCode))." }
     }
     # Whether it reads the processor, teste.rs finds out: with temperatura.ps1, in a new process.
     [Console]::Out.WriteLine("OK|$reiniciar")

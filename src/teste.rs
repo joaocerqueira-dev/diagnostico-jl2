@@ -59,6 +59,18 @@ struct Shared {
     /// Why there is no temperature now; empty if there is.
     why: String,
     diagnosis: String,
+    /// Model and Windows, for the diagnosis.
+    computer: String,
+    /// The reader was installed after this test, and it reads the processor.
+    fixed: bool,
+}
+
+/// What the installation left: its answer and how the new reader is doing.
+struct Checked {
+    msg: String,
+    /// Why it still doesn't read the processor; empty if it does.
+    why: String,
+    diagnosis: String,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -68,7 +80,7 @@ pub struct Teste {
     shared: Arc<Mutex<Shared>>,
     started: Option<Instant>,
     running: bool,
-    install_rx: Option<std::sync::mpsc::Receiver<String>>,
+    install_rx: Option<std::sync::mpsc::Receiver<Checked>>,
     install_msg: String,
 }
 
@@ -306,18 +318,24 @@ fn driver_error() -> Option<i32> {
     std::fs::OpenOptions::new().read(true).write(true).open(r"\\?\GLOBALROOT\Device\PawnIO").err().map(|e| e.raw_os_error().unwrap_or(-1))
 }
 
-/// What the person reads after the installer: "instalado" only with the processor's temperature in hand.
+/// What the person reads after the installer, from its answer and from what a new reader read: the message, and why there is
+/// still no temperature. "Instalado" only with the processor's temperature in hand.
 #[cfg(any(windows, test))]
-fn installed(out: &str, check: impl FnOnce() -> Result<(f32, String), String>) -> String {
-    let restart = match out.lines().rev().find_map(|l| l.trim().split_once('|')) {
-        Some(("OK", r)) => r == "REINICIAR",
-        Some(("ERRO", e)) => return e.into(),
-        _ => return "Não foi possível instalar o leitor (sem resposta).".into(),
+fn installed(out: &str, read: Result<(f32, String), String>) -> (String, String) {
+    let answer = out.lines().rev().find_map(|l| l.trim().split_once('|'));
+    let error = match answer {
+        Some(("OK", _)) => None,
+        Some(("ERRO", e)) => Some(e),
+        _ => Some("Não foi possível instalar o leitor (sem resposta)."),
     };
-    match check() {
-        Ok((t, src)) => format!("Instalado. Processador agora: {t:.0} °C {}. Rode o teste novamente.", src.trim_start_matches("sensor do processador ")),
-        Err(_) if restart => "Reinicie o computador para terminar de instalar o driver PawnIO e rode o teste novamente.".into(),
-        Err(why) => format!("O leitor foi baixado, mas ainda não lê o processador. {why}"),
+    match (error, read) {
+        (None, Ok((t, src))) => (format!("Instalado. Processador agora: {t:.0} °C {}. Rode o teste novamente.", src.trim_start_matches("sensor do processador ")), String::new()),
+        (Some(e), Ok((t, _))) => (format!("{e} Mesmo assim, o processador foi lido agora: {t:.0} °C."), String::new()),
+        (Some(e), Err(why)) => (e.into(), why),
+        (None, Err(why)) => (
+            "O leitor foi baixado, mas ainda não lê o processador.".into(),
+            if answer == Some(("OK", "REINICIAR")) { "Reinicie o computador para terminar de instalar o driver PawnIO e rode o teste novamente.".into() } else { why },
+        ),
     }
 }
 
@@ -444,14 +462,17 @@ fn installed_means_the_processor_was_read() {
     assert!(said(lib, None).starts_with("O leitor de temperatura não respondeu."));
     assert!(why(&Reader { ended: true, ..reader(&format!("{lib}t|CPU Package|50.0\r\n.\r\n")) }, || None).starts_with("O leitor de temperatura não respondeu."));
 
-    let ok = || Ok((47.4, "sensor do processador (CPU Package)".to_string()));
-    let no = || Err("Falta o driver PawnIO.".to_string());
-    assert_eq!(installed("OK|\r\n", ok), "Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.");
-    assert_eq!(installed("OK|REINICIAR\r\n", ok), "Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.");
-    assert_eq!(installed("OK|\r\n", no), "O leitor foi baixado, mas ainda não lê o processador. Falta o driver PawnIO.");
-    assert!(installed("OK|REINICIAR\r\n", no).starts_with("Reinicie o computador"));
-    assert_eq!(installed("ERRO|Não foi possível instalar o leitor: sem rede\r\n", || panic!("nothing to check")), "Não foi possível instalar o leitor: sem rede");
-    assert!(installed("", || panic!("nothing to check")).contains("sem resposta"));
+    let ok = |out: &str| installed(out, Ok((47.4, "sensor do processador (CPU Package)".into())));
+    let no = |out: &str| installed(out, Err("Falta o driver PawnIO.".into()));
+    for out in ["OK|\r\n", "OK|REINICIAR\r\n"] {
+        assert_eq!(ok(out), ("Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.".into(), String::new()));
+        assert!(!no(out).0.contains("Instalado"));
+    }
+    assert_eq!(no("OK|\r\n").1, "Falta o driver PawnIO.");
+    assert!(no("OK|REINICIAR\r\n").1.starts_with("Reinicie o computador"));
+    assert_eq!(no("ERRO|Não foi possível instalar o leitor: sem rede\r\n"), ("Não foi possível instalar o leitor: sem rede".into(), "Falta o driver PawnIO.".into()));
+    assert_eq!(ok("ERRO|Sem rede.\r\n"), ("Sem rede. Mesmo assim, o processador foi lido agora: 47 °C.".into(), String::new()));
+    assert!(no("").0.contains("sem resposta"));
 }
 
 /// Each round stands alone, and only counts when it is whole.
@@ -534,10 +555,13 @@ impl Thermo {
     }
     /// Opens a new reader, as the next test will, and tries to read the processor.
     #[cfg(windows)]
-    fn check() -> Result<(f32, String), String> {
+    fn check(installer: &str, computer: &str) -> Checked {
         let mut thermo = Self::new();
         wait_reader(&AtomicBool::new(false), 2 * OPENING, || thermo.ready());
-        thermo.read().ok_or_else(|| why(&thermo.latest.lock().unwrap(), driver_error))
+        let read = thermo.read();
+        let (why, diagnosis) = thermo.report(computer, read.is_none());
+        let (msg, why) = installed(installer, read.ok_or(why));
+        Checked { msg, why, diagnosis }
     }
 
     #[cfg(not(windows))]
@@ -783,7 +807,8 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         let clock = read_clock();
         let model = sys.as_ref().and_then(|s| Some(s.cpus().first()?.brand().trim().to_string())).unwrap_or_default();
         let build = sysinfo::System::kernel_version().unwrap_or_default();
-        let (why, diagnosis) = thermo.report(&format!("Processador: {model}\nWindows: build {build}"), temp.is_none());
+        let computer = format!("Processador: {model}\nWindows: build {build}");
+        let (why, diagnosis) = thermo.report(&computer, temp.is_none());
         let mut now = vec![];
         if let Some(t) = temp {
             now.push(("Temperatura", String::new(), "°C", t));
@@ -792,7 +817,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         let mut s = sh.lock().unwrap();
         track(&mut s.rows, now);
         s.samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu, clock });
-        (s.why, s.diagnosis) = (why, diagnosis);
+        (s.why, s.diagnosis, s.computer) = (why, diagnosis, computer);
         drop(s);
         ctx.request_repaint();
         temp
@@ -1124,7 +1149,24 @@ fn max_temp(s: &Shared) -> Option<f32> {
 }
 
 impl Teste {
+    /// The installation ended: what the test had said about the missing temperature is old.
+    fn take_installation(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        match self.install_rx.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Err(TryRecvError::Disconnected)) => self.install_msg = "Não foi possível instalar o leitor (sem resposta).".into(),
+            Some(Ok(c)) => {
+                self.install_msg = c.msg;
+                let mut s = self.shared.lock().unwrap();
+                s.fixed = c.why.is_empty();
+                (s.why, s.diagnosis) = (c.why, c.diagnosis);
+            }
+        }
+        self.install_rx = None;
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.take_installation();
         let sh = self.shared.lock().unwrap().clone();
         if sh.finished {
             self.running = false;
@@ -1238,13 +1280,15 @@ impl Teste {
                 chart(ui, &sh.samples);
                 if !sh.samples.is_empty() && !seen(&sh.samples) {
                     ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        tema::inline(ui, "triangle-warning", tema::c().warning);
-                        ui.label(
-                            egui::RichText::new("Sem leitura da temperatura do processador: a parada automática a 100 °C está sem efeito. O desempenho é medido mesmo assim.")
-                                .color(tema::c().warning),
-                        );
-                    });
+                    if !sh.fixed {
+                        ui.horizontal_wrapped(|ui| {
+                            tema::inline(ui, "triangle-warning", tema::c().warning);
+                            ui.label(
+                                egui::RichText::new("Sem leitura da temperatura do processador: a parada automática a 100 °C está sem efeito. O desempenho é medido mesmo assim.")
+                                    .color(tema::c().warning),
+                            );
+                        });
+                    }
                     if !sh.why.is_empty() {
                         ui.label(&sh.why);
                     }
@@ -1295,18 +1339,14 @@ impl Teste {
 impl Teste {
     /// Installs the open-source LibreHardwareMonitor library and PawnIO driver, used to read the CPU sensor, and tries them.
     fn installer(&mut self, ui: &mut egui::Ui) {
-        if let Some(m) = self.install_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.install_msg = m;
-            self.install_rx = None;
-        }
         ui.horizontal_wrapped(|ui| {
             let busy = self.install_rx.is_some();
             if ui.add_enabled(!busy && !self.running, super::tema::secondary("download", "Instalar leitor de temperatura")).clicked() {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
+                let (ctx, computer) = (ui.ctx().clone(), self.shared.lock().unwrap().computer.clone());
                 std::thread::spawn(move || {
                     let out = super::run_ps(include_str!("instalar_sensor.ps1")).unwrap_or_default();
-                    let _ = tx.send(installed(&out, Thermo::check));
+                    let _ = tx.send(Thermo::check(&out, &computer));
                     ctx.request_repaint();
                 });
                 self.install_rx = Some(rx);
@@ -1360,10 +1400,28 @@ fn installer_checks_before_it_runs() {
     // In this order: how it downloads, the right Windows, signature, old version aside, copy (or bring it back), driver, answer.
     for step in [
         "Get-FileHash -Algorithm SHA256", "throw", "Is64BitProcess", "17763", "throw", "$env:ProgramFiles", "Get-AuthenticodeSignature", "-ne 'Valid'", "throw",
-        "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "Move-Item -Path $velho -Destination $dest", "'-install', '-silent'", "3010", "1072", "throw", "\"OK|", "\"ERRO|",
+        "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "Move-Item -Path $velho -Destination $dest", "'-install', '-silent'", ".WaitForExit(180000)", "throw", "3010", "1072", "throw", "\"OK|", "\"ERRO|",
     ] {
         rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
     }
+    // Each check as it has to be: a wrong file, signature, Windows or exit code stops everything.
+    for line in [
+        "if ((Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $sha) { throw ",
+        "if (-not [Environment]::Is64BitProcess -or $build -lt 17763) { throw ",
+        "if (-not $tem -or $tem -lt [version]'2.2.0') {",
+        "if (\"$sig\" -ne 'Valid') { throw ",
+        "if (-not $p.WaitForExit(180000)) { throw ",
+        "if ($p.ExitCode -eq 3010) { $reiniciar = 'REINICIAR' }",
+        "elseif ($p.ExitCode -eq 1072) { throw ",
+        "elseif ($p.ExitCode -ne 0) { throw ",
+        "try { [IO.Directory]::Delete((Join-Path $env:LOCALAPPDATA 'FichaTecnica\\sensores'), $true) } catch { }",
+    ] {
+        assert_eq!(s.lines().filter(|l| l.trim_start().starts_with(line)).count(), 1, "{line}");
+    }
+    // One program runs, after its signature, and nobody kills it in the middle.
+    assert_eq!(s.matches("Start-Process").count(), 1);
+    assert!(s.find("-ne 'Valid') { throw").unwrap() < s.find("Start-Process").unwrap());
+    assert!(!s.contains("Kill(") && !s.contains("Stop-Process"));
     // Fixed versions with their hashes (GitHub API). Nothing of "latest", winget or a folder other programs can write to.
     for (file, sha) in [
         ("https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip", "086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001"),
@@ -1539,7 +1597,8 @@ fn reader_only_lists_the_processors_sensors() {
     // What `follow_readings` understands.
     assert!(s.contains("$mark = if ([string]$type -eq 'Temperature') { 't' } elseif ([string]$type -eq 'Power') { 'p' } else { return }"));
     assert!(s.contains("WriteLine(\"$mark|$name|$v\")") && s.contains("Show $s.SensorType $s.Name $s.Value") && s.contains("Show $_.SensorType $_.Name $_.Value"));
-    // The zones have their own mark, for the diagnosis.
+    // The zones have their own mark, for the diagnosis. They are asked for once, without a reading, and for a few seconds.
+    assert!(s.contains("if (-not $read -and -not $zones) {") && s.contains("MSAcpi_ThermalZoneTemperature -OperationTimeoutSec 3 |"));
     assert!(s.lines().filter(|l| l.contains("Acpi")).all(|l| l.contains("WriteLine(\"z|")));
     // The library only loads with its dependencies found by name.
     assert!(s.find("add_AssemblyResolve(").unwrap() < s.find("::LoadFrom($dll)").unwrap());
@@ -1559,6 +1618,30 @@ fn without_a_reading_the_tab_says_so() {
     assert!(warned(&[Some(50.0), None, None, None]));
     assert!(!warned(&[Some(50.0), None, None]), "up to two late ones are normal");
     assert!(!warned(&[None, Some(50.0)]));
+}
+
+/// Regression: after the installation the tab still showed, and copied, why the old test had no temperature.
+#[test]
+fn the_installation_replaces_the_old_reason() {
+    let after = |why: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let blind = Shared { samples: vec![Sample { t: 1.0, temp: None, cpu: 0.0, clock: None }], why: "motivo velho".into(), diagnosis: "diagnóstico velho".into(), finished: true, ..Default::default() };
+        let mut w = super::Window::new(2);
+        w.app.teste = Teste { shared: Arc::new(Mutex::new(blind)), started: Some(Instant::now()), install_rx: Some(rx), ..Default::default() };
+        assert!(w.texts().contains("motivo velho"));
+        // A test now would hold the files being replaced.
+        w.click("Testar novamente");
+        assert!(!w.app.teste.running);
+        tx.send(Checked { msg: "resposta".into(), why: why.into(), diagnosis: "diagnóstico novo".into() }).unwrap();
+        let texts = w.texts();
+        assert!(w.app.teste.install_rx.is_none() && w.app.teste.install_msg == "resposta");
+        assert_eq!(w.app.teste.shared.lock().unwrap().diagnosis, "diagnóstico novo");
+        assert!(!texts.contains("motivo velho"), "{texts}");
+        texts
+    };
+    assert!(!after("").contains("Sem leitura da temperatura"));
+    let still = after("motivo novo");
+    assert!(still.contains("Sem leitura da temperatura") && still.contains("motivo novo"), "{still}");
 }
 
 /// Regression: the spinner redrew the window without a pause, taking processor time from what was being measured.

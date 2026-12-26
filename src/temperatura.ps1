@@ -58,14 +58,18 @@ do {
     # Source 2: LibreHardwareMonitor / OpenHardwareMonitor running as an app (they publish WMI).
     if (-not $read) {
         foreach ($ns in 'root/LibreHardwareMonitor', 'root/OpenHardwareMonitor') {
-            Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.Identifier -match 'cpu' } | ForEach-Object { Show $_.SensorType $_.Name $_.Value }
+            Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.Identifier -match 'cpu' } | ForEach-Object {
+                Show $_.SensorType $_.Name $_.Value
+                if ($_.SensorType -eq 'Temperature' -and $_.Value -gt 0) { $read = $true }
+            }
         }
     }
     [Console]::Out.WriteLine('.')
-    # Windows' thermal zones (tenths of Kelvin) only go to the diagnosis: the board may give any number, even a fixed one.
-    if (-not $zones) {
+    # Windows' thermal zones (tenths of Kelvin) only go to the diagnosis of a missing temperature: the board may give any
+    # number, even a fixed one. Once, and not for long: some boards take a while, and the next round waits.
+    if (-not $read -and -not $zones) {
         $zones = $true
-        Get-CimInstance -Namespace root/wmi MSAcpi_ThermalZoneTemperature | ForEach-Object { [Console]::Out.WriteLine("z|$($_.InstanceName)|$($_.CurrentTemperature)") }
+        Get-CimInstance -Namespace root/wmi MSAcpi_ThermalZoneTemperature -OperationTimeoutSec 3 | ForEach-Object { [Console]::Out.WriteLine("z|$($_.InstanceName)|$($_.CurrentTemperature)") }
     }
 } while (-not $dono.WaitForExit(900))
 if ($lhm) { $lhm.Close() }
