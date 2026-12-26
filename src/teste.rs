@@ -745,6 +745,9 @@ fn doubts(s: &Shared) -> Vec<String> {
         d.push(format!("O processador já estava em uso antes do teste ({busy:.0}%). Feche outros programas e repita."));
     }
     d.extend(s.power.map(String::from));
+    if rose(s) {
+        d.push("Outro programa pode ter usado o processador no começo do estresse, e a pontuação de todos os núcleos pode ter saído menor que a real. Feche outros programas e repita.".into());
+    }
     if let [_, rest @ ..] = &s.singles[..] && !rest.is_empty() {
         let m = median(rest);
         if rest.iter().filter(|r| (**r - m).abs() > m * UNEVEN).count() > UNEVEN_SECS {
@@ -975,11 +978,22 @@ fn throttle_pct(rates: &[f64]) -> Option<f64> {
     (a > 0.0).then(|| (1.0 - b / a) * 100.0)
 }
 
+/// How much the speed may change during the stress and still be the same, in %.
+const CHANGE_PCT: f64 = 10.0;
+
+/// Nothing makes a processor faster as it heats up: something else was using it in the first seconds, where the score comes from.
+fn rose(s: &Shared) -> bool {
+    throttle_pct(&s.rates).is_some_and(|p| p < -CHANGE_PCT)
+}
+
 /// What a drop in speed says. Losing the turbo after some seconds is how a healthy processor works, so heat is only
 /// named when the processor's own temperature supports it.
 fn stability(s: &Shared) -> Option<String> {
     let p = throttle_pct(&s.rates)?;
-    if p <= 10.0 {
+    if rose(s) {
+        return Some(format!("Atenção - resultado instável: a velocidade subiu {:.0}% durante o teste. Feche outros programas e repita.", -p));
+    }
+    if p <= CHANGE_PCT {
         return Some("Boa - desempenho estável".into());
     }
     // It did less work at the same speed: someone else was using the processor.
@@ -1068,6 +1082,7 @@ fn score(s: &Shared) -> (String, &'static str) {
     let points = |p: f64| format!("{:.0}", p * 10.0);
     match (s.canceled, s.multi, s.single) {
         (true, ..) => ("—".into(), "teste cancelado"),
+        (_, Some(m), _) if rose(s) => (points(m), "pontos · resultado instável"),
         (_, Some(m), _) => (points(m), "pontos · todos os núcleos"),
         (_, _, Some(s)) => (points(s), "pontos · 1 núcleo"),
         _ => ("—".into(), "medindo..."),
@@ -1084,7 +1099,9 @@ fn results(s: &Shared) -> Vec<Item> {
         i.push(kv("Pontuação todos os núcleos", format!("{:.0} pontos", m * 10.0)));
         if let Some(p) = throttle_pct(&s.rates) {
             let kept = 100.0 - p;
-            i.push(kv("Desempenho sustentado", format!("{:.0} pontos ({kept:.0}% do início)", m * 10.0 * kept / 100.0)));
+            let points = format!("{:.0} pontos", m * 10.0 * kept / 100.0);
+            // More than at the start is no merit: it only says the start was slow.
+            i.push(kv("Desempenho sustentado", if rose(s) { "não avaliado".into() } else if kept > 100.0 { points } else { format!("{points} ({kept:.0}% do início)") }));
         }
         if let Some(one) = s.single.filter(|one| *one > 0.0) {
             i.push(kv("Todos os núcleos juntos", format!("rendem como {:.1} núcleos", m / one).replace('.', ",")));
@@ -1658,4 +1675,24 @@ fn the_screen_rests_while_it_measures() {
         wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     }
     assert!(wait >= Duration::from_secs(1), "{wait:?}");
+}
+
+/// Regression: with another program busy in the first seconds, a real test said "148% do início" and "Boa - desempenho estável".
+#[test]
+fn a_speed_that_rises_is_not_a_result() {
+    let with = |end: f64| Shared { rates: (0..60).map(|i| if i < 28 { 100.0 } else { end }).collect(), ..after_stress(false) };
+    let row = |s: &Shared, k: &str| results(s).into_iter().find(|i| i.k == k).map(|i| i.v).unwrap_or_default();
+    let risen = with(148.0);
+    let stability = row(&risen, "Estabilidade do desempenho");
+    assert!(stability.starts_with("Atenção - resultado instável") && stability.contains("Feche outros programas e repita"), "{stability}");
+    assert_eq!(row(&risen, "Desempenho sustentado"), "não avaliado");
+    // The score was measured in those seconds.
+    assert!(row(&risen, "Observação").contains("pontuação"), "{}", row(&risen, "Observação"));
+    assert_eq!(score(&risen), ("1000".into(), "pontos · resultado instável"));
+    // A little more is normal, but it isn't a merit.
+    let little = with(104.0);
+    assert_eq!((row(&little, "Desempenho sustentado").as_str(), row(&little, "Observação").as_str()), ("1040 pontos", ""));
+    assert_eq!(row(&little, "Estabilidade do desempenho"), "Boa - desempenho estável");
+    assert_eq!(row(&with(80.0), "Desempenho sustentado"), "800 pontos (80% do início)");
+    assert_eq!(score(&with(80.0)).1, "pontos · todos os núcleos");
 }
