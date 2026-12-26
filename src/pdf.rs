@@ -255,3 +255,21 @@ fn pdf_is_well_formed() {
     let entry = ascii(&pdf[xref..]).lines().nth(4).unwrap()[..10].parse::<usize>().unwrap();
     assert!(pdf[entry..].starts_with(b"2 0 obj"));
 }
+
+/// Regression: "Saúde: Boa", in green, only because Windows had no alert about the disk.
+#[test]
+fn a_disk_without_alerts_is_not_called_good() {
+    let s = include_str!("coletar.ps1");
+    assert!(!s.contains("'Boa'"));
+    let text = s.split_once("$semAlerta = '").unwrap().1.split_once('\'').unwrap().0;
+    assert!(s.contains("'Healthy' { $semAlerta }") && s.contains("-eq 'OK') { $semAlerta }"));
+    assert!(!text.contains("aba"), "the client reads this on paper");
+    assert_eq!(super::tema::status_color(text), None);
+    // Whole, on one line, in the colour of ordinary text.
+    let pdf = build(&[Section { t: "Disco 1".into(), i: vec![super::kv("Saúde", text)] }], &[], "01/01/2026", "PC");
+    let mut row = format!("BT {:.3} {:.3} {:.3} rg /F2 9.5 Tf ", TEXT.0, TEXT.1, TEXT.2).into_bytes();
+    let at = pdf.windows(row.len()).position(|w| w == row).expect("not in the ordinary colour");
+    row.clear();
+    encode(text, &mut row);
+    assert!(pdf[at..].windows(row.len()).any(|w| w == row), "broken in two lines");
+}

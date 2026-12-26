@@ -145,25 +145,29 @@ impl Saude {
     }
 }
 
-/// Evaluates an `-or` chain of the script with these values. A variable with no value is $null, unless the script
-/// defines it as another chain in parentheses.
+/// Evaluates a condition of the script (`-or` of `-and`s) with these values. A variable with no value is $null, unless
+/// the script defines it as another condition in parentheses.
 #[cfg(test)]
-fn holds(script: &str, chain: &str, vars: &[(&str, &str)]) -> bool {
+fn holds(script: &str, cond: &str, vars: &[(&str, &str)]) -> bool {
     let val = |n: &str| vars.iter().find(|v| v.0 == n).map(|v| v.1);
-    chain.split(" -or ").any(|t| {
+    let num = |n: &str| val(n).map_or(0.0, |v| v.parse::<f64>().unwrap());
+    let term = |t: &str| {
         let t = t.trim().trim_matches(['(', ')']);
         if let Some(n) = t.strip_prefix("$null -ne ") {
             val(n).is_some()
         } else if let Some((n, s)) = t.split_once(" -eq ") {
             val(n) == Some(s.trim_matches('\''))
-        } else if let Some(n) = t.strip_suffix(" -gt 0") {
-            val(n).is_some_and(|v| v != "0")
+        } else if let Some((n, x)) = t.split_once(" -gt ") {
+            num(n) > x.parse().unwrap()
+        } else if let Some((n, x)) = t.split_once(" -ge ") {
+            num(n) >= x.parse().unwrap()
         } else {
             assert!(t.starts_with('$') && !t.contains(' '), "the test can't read: {t}");
             let def = script.lines().find_map(|l| l.trim().strip_prefix(&format!("{t} = (")));
-            val(t).is_some_and(|v| v != "0") || def.is_some_and(|d| holds(script, d, vars))
+            val(t).is_some_and(|v| v != "0" && !v.is_empty()) || def.is_some_and(|d| holds(script, d, vars))
         }
-    })
+    };
+    cond.split(" -or ").any(|c| c.split(" -and ").all(term))
 }
 
 /// Regression: USB, RAID and virtual disks, or any disk without administrator, were "Boa" with nothing read.
@@ -176,7 +180,7 @@ fn a_disk_is_only_good_when_it_was_read() {
     let good = |vars: &[(&str, &str)]| holds(s, cond, &[&[("$estado", "Healthy"), ("$dd.Status", "OK")], vars].concat());
     assert!(!good(&[]), "nothing read");
     assert!(!good(&[("$wear", "0")]), "a zero proves nothing");
-    for read in ["$realoc", "$pend", "$errLeit", "$errEscr", "$pf"] {
+    for read in ["$realoc", "$pend", "$incorr", "$errLeit", "$errEscr", "$pf"] {
         assert!(good(&[(read, "0")]), "{read}");
     }
     for nvme in ["$horas", "$temp", "$wear"] {
@@ -197,4 +201,52 @@ fn hard_disks_have_no_wear() {
     let (before, after) = s.split_once("$rc.Wear").unwrap();
     assert!(before.contains("$tipo = switch") && before.ends_with("$wear = if ($tipo -ne 'HD') { "));
     assert!(!after.contains("$rc.Wear"));
+}
+
+/// Regression: a disk whose Status was "Error" or "Degraded" was "Boa" when its counters were zero.
+#[test]
+fn bad_signs_count_with_or_without_counters() {
+    let s = include_str!("saude.ps1");
+    // The worst verdict among the lines `if (...) { $sit = '...'; $motivos += ...`.
+    let verdict = |vars: &[(&str, &str)]| {
+        let given: Vec<_> = s
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("if (")?.split_once(") { $sit = '"))
+            .filter_map(|(cond, rest)| Some((cond, rest.split_once("'; $motivos += ")?.0)))
+            .filter(|(cond, _)| holds(s, cond, vars))
+            .map(|(_, v)| v)
+            .collect();
+        ["Ruim", "Atenção"].into_iter().find(|v| given.contains(v)).unwrap_or("")
+    };
+    for zeros in [&[][..], &[("$realoc", "0"), ("$pend", "0"), ("$incorr", "0"), ("$wear", "0")]] {
+        let with = |sign: (&'static str, &'static str)| verdict(&[zeros, &[sign]].concat());
+        assert_eq!(verdict(zeros), "");
+        assert_eq!(with(("$dd.Status", "OK")), "");
+        for bad in [("$pf.PredictFailure", "1"), ("$dd.Status", "Pred Fail"), ("$dd.Status", "Error"), ("$estado", "Unhealthy")] {
+            assert_eq!(with(bad), "Ruim", "{bad:?}");
+        }
+        for warn in [("$dd.Status", "Degraded"), ("$dd.Status", "Stressed"), ("$estado", "Warning")] {
+            assert_eq!(with(warn), "Atenção", "{warn:?}");
+        }
+    }
+    assert_eq!(verdict(&[("$incorr", "1")]), "Ruim");
+    assert_eq!((verdict(&[("$wear", "89")]), verdict(&[("$wear", "90")])), ("", "Atenção"));
+}
+
+/// Regression: attribute 198 at zero hid the errors of 187. The greater of the two counts, never their sum.
+#[test]
+fn neither_error_attribute_hides_the_other() {
+    let s = include_str!("saude.ps1");
+    let def = s.lines().find_map(|l| l.trim().strip_prefix("$incorr = ")).unwrap();
+    assert_eq!(def, "@($at[198], $at[187] | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0]");
+}
+
+#[test]
+fn life_left_needs_a_reading() {
+    let s = include_str!("saude.ps1");
+    let cond = s.split_once("KV 'Vida útil restante (SSD)' $(if (").unwrap().1.split_once(") {").unwrap().0;
+    let shown = |tipo: &'static str, wear: &'static str, temp: &'static str| holds(s, cond, &[("$tipo", tipo), ("$wear", wear), ("$temp", temp)]);
+    assert!(shown("SSD", "0", "40") && shown("SSD", "7", "0") && shown("", "7", "0"));
+    // An unknown type may be a hard disk; and a zero with nothing else read isn't "100%".
+    assert!(!shown("", "0", "40") && !shown("SSD", "0", "0"));
 }

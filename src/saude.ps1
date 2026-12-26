@@ -40,7 +40,8 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
 
         $realoc = $at[5]
         $pend = $at[197]
-        $incorr = if ($null -ne $at[198]) { $at[198] } else { $at[187] }
+        # Both may count the same errors, and a drive may keep only one of them up to date: the greater, not the sum.
+        $incorr = @($at[198], $at[187] | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0]
         $crc = $at[199]
         $horas = if ($rc.PowerOnHours) { $rc.PowerOnHours } elseif ($at[9]) { $at[9] % 4294967296 } else { $null }
         $temp = if ($rc.Temperature) { $rc.Temperature } elseif ($at[194]) { $at[194] % 256 } else { $null }
@@ -51,19 +52,21 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $estado = [string]$d.HealthStatus
 
         $ruins = [uint64]0; foreach ($n in $realoc, $pend, $incorr, $errLeit, $errEscr) { if ($n) { $ruins += $n } }
-        $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
+        $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $incorr) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
         # Did the disk itself say anything about its health? Zero hours, degrees or wear is what a silent disk reports.
         $leu = ($sabe -or $null -ne $pf -or $horas -gt 0 -or $temp -gt 0 -or $wear -gt 0)
 
         $sit = 'Não informado'
         $motivos = @()
         if ($pf.PredictFailure -or $dd.Status -eq 'Pred Fail') { $sit = 'Ruim'; $motivos += 'o próprio disco prevê falha (SMART)' }
+        if ($dd.Status -eq 'Error') { $sit = 'Ruim'; $motivos += 'o Windows informa erro no disco' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
         if ($pend -gt 0 -or $incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Ruim'; $motivos += 'há setores ilegíveis ou erros não corrigidos' }
         if ($sit -ne 'Ruim') {
             if ($realoc -gt 0) { $sit = 'Atenção'; $motivos += 'o disco já substituiu setores defeituosos' }
             if ($wear -ge 90) { $sit = 'Atenção'; $motivos += 'o SSD está perto do fim da vida útil' }
             if ($estado -eq 'Warning') { $sit = 'Atenção'; $motivos += 'o Windows emitiu um alerta para o disco' }
+            if ($dd.Status -eq 'Degraded' -or $dd.Status -eq 'Stressed') { $sit = 'Atenção'; $motivos += 'o Windows informa que o disco não está funcionando normalmente' }
             if ($crc -gt 0) { $sit = 'Atenção'; $motivos += 'erros de comunicação (verifique o cabo SATA)' }
         }
         if (-not $motivos.Count) {
