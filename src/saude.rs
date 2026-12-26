@@ -54,7 +54,7 @@ fn analyse() -> Report {
             i: vec![
                 kv("Situação", sit),
                 kv("Estado SMART", if smart.is_empty() { "não informado".into() } else { smart }),
-                kv("Setores defeituosos (total)", "contagem detalhada disponível apenas no Windows"),
+                kv("Setores com defeito", "contagem detalhada disponível apenas no Windows"),
             ],
         }],
     }
@@ -203,21 +203,23 @@ fn hard_disks_have_no_wear() {
     assert!(!after.contains("$rc.Wear"));
 }
 
+/// The worst verdict among the lines `if (...) { $sit = '...'; $motivos += ...` of the script.
+#[cfg(test)]
+fn verdict(vars: &[(&str, &str)]) -> &'static str {
+    let s = include_str!("saude.ps1");
+    let given: Vec<_> = s
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("if (")?.split_once(") { $sit = '"))
+        .filter_map(|(cond, rest)| Some((cond, rest.split_once("'; $motivos += ")?.0)))
+        .filter(|(cond, _)| holds(s, cond, vars))
+        .map(|(_, v)| v)
+        .collect();
+    ["Ruim", "Atenção"].into_iter().find(|v| given.contains(v)).unwrap_or("")
+}
+
 /// Regression: a disk whose Status was "Error" or "Degraded" was "Boa" when its counters were zero.
 #[test]
 fn bad_signs_count_with_or_without_counters() {
-    let s = include_str!("saude.ps1");
-    // The worst verdict among the lines `if (...) { $sit = '...'; $motivos += ...`.
-    let verdict = |vars: &[(&str, &str)]| {
-        let given: Vec<_> = s
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("if (")?.split_once(") { $sit = '"))
-            .filter_map(|(cond, rest)| Some((cond, rest.split_once("'; $motivos += ")?.0)))
-            .filter(|(cond, _)| holds(s, cond, vars))
-            .map(|(_, v)| v)
-            .collect();
-        ["Ruim", "Atenção"].into_iter().find(|v| given.contains(v)).unwrap_or("")
-    };
     for zeros in [&[][..], &[("$realoc", "0"), ("$pend", "0"), ("$incorr", "0"), ("$wear", "0")]] {
         let with = |sign: (&'static str, &'static str)| verdict(&[zeros, &[sign]].concat());
         assert_eq!(verdict(zeros), "");
@@ -229,7 +231,6 @@ fn bad_signs_count_with_or_without_counters() {
             assert_eq!(with(warn), "Atenção", "{warn:?}");
         }
     }
-    assert_eq!(verdict(&[("$incorr", "1")]), "Ruim");
     assert_eq!((verdict(&[("$wear", "89")]), verdict(&[("$wear", "90")])), ("", "Atenção"));
 }
 
@@ -238,7 +239,27 @@ fn bad_signs_count_with_or_without_counters() {
 fn neither_error_attribute_hides_the_other() {
     let s = include_str!("saude.ps1");
     let def = s.lines().find_map(|l| l.trim().strip_prefix("$incorr = ")).unwrap();
-    assert_eq!(def, "@($at[198], $at[187] | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0]");
+    assert_eq!(def, "if ($hd) { @((Conta $at[198]), (Conta $at[187]) | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0] }");
+}
+
+/// Regression: one bad sector in a hard disk was "Ruim", and so was a healthy SSD whose maker uses 187, 197 or 198 for
+/// something else. Old cable errors, which are never cleared, kept a good disk in "Atenção".
+#[test]
+fn raw_counters_warn_only_on_hard_disks() {
+    let s = include_str!("saude.ps1");
+    let def = |name: &str| s.lines().find_map(|l| l.trim().strip_prefix(&format!("{name} = "))).unwrap();
+    for sign in ["$realoc", "$pend", "$incorr", "$errLeit", "$errEscr"] {
+        assert_eq!((verdict(&[("$hd", "1"), (sign, "0")]), verdict(&[("$hd", "1"), (sign, "3")])), ("", "Atenção"), "{sign}");
+    }
+    // An unknown type is as careful as a hard disk; in an SSD, 5 only informs and the others aren't even read.
+    assert_eq!(def("$hd"), "$tipo -notlike 'SSD*'");
+    assert_eq!(verdict(&[("$realoc", "3")]), "");
+    assert!(def("$pend").starts_with("if ($hd) {") && def("$incorr").starts_with("if ($hd) {"));
+    assert_eq!(verdict(&[("$hd", "1"), ("$crc", "900")]), "");
+    // 16 bits, and all ones is "not supported".
+    assert!(s.contains("function Conta($r) { if ($null -ne $r -and $r % 4294967296 -ne 4294967295) { $r % 65536 } }"));
+    // No total: pending and reallocated sectors may be the same ones.
+    assert!(!s.contains("$ruins"));
 }
 
 #[test]

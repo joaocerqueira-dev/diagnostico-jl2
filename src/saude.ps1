@@ -27,6 +27,8 @@ function SmartAttrs($bytes) {
     }
     $a
 }
+# A sector counter: its low 16 bits (some makers pack other data above them). All ones is "not supported".
+function Conta($r) { if ($null -ne $r -and $r % 4294967296 -ne 4294967295) { $r % 65536 } }
 
 $i = 0
 foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
@@ -39,20 +41,21 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $at = SmartAttrs $sm.VendorSpecific
         $rc = if ($d) { $d | Get-StorageReliabilityCounter } else { $null }
 
-        $realoc = $at[5]
-        $pend = $at[197]
+        $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
+        # SSD makers give 187, 197 and 198 other meanings (reads done, a flag that comes and goes). An unknown type counts as a hard disk.
+        $hd = $tipo -notlike 'SSD*'
+        $realoc = Conta $at[5]
+        $pend = if ($hd) { Conta $at[197] }
         # Both may count the same errors, and a drive may keep only one of them up to date: the greater, not the sum.
-        $incorr = @($at[198], $at[187] | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0]
-        $crc = $at[199]
+        $incorr = if ($hd) { @((Conta $at[198]), (Conta $at[187]) | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0] }
+        $crc = if ($hd -or $dd.Model -notmatch 'OCZ') { $at[199] }  # there it's the data written
         $horas = if ($rc.PowerOnHours) { $rc.PowerOnHours } elseif ($at[9]) { $at[9] % 4294967296 } else { $null }
         $temp = if ($rc.Temperature) { $rc.Temperature } elseif ($at[194]) { $at[194] % 256 } else { $null }
         $errLeit = $rc.ReadErrorsUncorrected
         $errEscr = $rc.WriteErrorsUncorrected
-        $tipo = switch -Regex ("$($d.MediaType) $($d.BusType)") { 'NVMe|17' { 'SSD NVMe'; break } 'SSD|\b4\b' { 'SSD'; break } 'HDD|\b3\b' { 'HD'; break } default { '' } }
         $wear = if ($tipo -ne 'HD') { $rc.Wear } else { $null }  # hard disks always report 0
         $estado = [string]$d.HealthStatus
 
-        $ruins = [uint64]0; foreach ($n in $realoc, $pend, $incorr, $errLeit, $errEscr) { if ($n) { $ruins += $n } }
         $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $incorr) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
         # Did the disk itself say anything about its health? Zero hours, degrees or wear is what a silent disk reports.
         $leu = ($sabe -or $null -ne $pf -or $horas -gt 0 -or $temp -gt 0 -or $wear -gt 0)
@@ -62,14 +65,15 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         if ($pf.PredictFailure -or $dd.Status -eq 'Pred Fail') { $sit = 'Ruim'; $motivos += 'o próprio disco prevê falha (SMART)' }
         if ($dd.Status -eq 'Error') { $sit = 'Ruim'; $motivos += 'o Windows informa erro no disco' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
-        if ($pend -gt 0 -or $incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Ruim'; $motivos += 'há setores ilegíveis ou erros não corrigidos' }
         if ($sit -ne 'Ruim') {
-            if ($realoc -gt 0) { $sit = 'Atenção'; $motivos += 'o disco já substituiu setores defeituosos' }
+            if ($pend -gt 0) { $sit = 'Atenção'; $motivos += 'há setores que o disco não consegue ler' }
+            if ($incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Atenção'; $motivos += 'houve erros que o disco não conseguiu corrigir' }
+            if ($hd -and $realoc -gt 0) { $sit = 'Atenção'; $motivos += 'o disco já substituiu setores defeituosos' }
+            if ($motivos.Count) { $motivos += 'faça backup agora' }
             if ($wear -ge 90) { $sit = 'Atenção'; $motivos += 'o SSD está perto do fim da vida útil' }
             if ($estado -eq 'Warning') { $sit = 'Atenção'; $motivos += 'o Windows emitiu um alerta para o disco' }
             if ($dd.Status -eq 'Degraded' -or $dd.Status -eq 'Stressed') { $sit = 'Atenção'; $motivos += 'o Windows informa que o disco não está funcionando normalmente' }
-            if ($crc -gt 0) { $sit = 'Atenção'; $motivos += 'erros de comunicação (verifique o cabo SATA)' }
-        }
+        } else { $motivos += 'faça backup agora' }
         if (-not $motivos.Count) {
             if ($leu) { $sit = 'Boa'; $motivos = @('nenhum problema encontrado') }
             else {
@@ -85,13 +89,13 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
             KV 'Situação' $sit
             KV 'Motivo' ($motivos -join '; ')
             KV 'Tipo' $tipo
-            KV 'Setores defeituosos (total)' $(if ($sabe) { $ruins } else { 'não informado pelo disco' })
-            KV 'Setores realocados' $realoc
+            KV 'Setores com defeito' $(if (-not $sabe) { 'não informado pelo disco' })
+            KV 'Setores realocados' $(if ($realoc -gt 0 -and -not $hd) { "$realoc (em SSD, só informativo)" } else { $realoc })
             KV 'Setores pendentes (instáveis)' $pend
             KV 'Setores incorrigíveis' $incorr
             KV 'Erros de leitura não corrigidos' $errLeit
             KV 'Erros de escrita não corrigidos' $errEscr
-            KV 'Erros de cabo / comunicação' $crc
+            KV 'Erros de cabo / comunicação' $(if ($crc -gt 0) { "$crc (nunca zera: troque o cabo e veja se o número sobe)" } else { $crc })
             KV 'Vida útil restante (SSD)' $(if ($wear -gt 0 -or ($null -ne $wear -and $tipo -and $leu)) { '{0}%' -f (100 - $wear) })
             KV 'Temperatura do disco' $(if ($temp) { '{0} °C' -f $temp })
             KV 'Horas ligado' $(if ($horas) { '{0:N0} h' -f $horas })

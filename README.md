@@ -24,7 +24,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Copiar:** copia a ficha como texto.
 
 ### Saúde do disco
-- Setores defeituosos, realocados e pendentes, além de erros de leitura e escrita (SMART).
+- Setores realocados, pendentes e incorrigíveis, além de erros de leitura e escrita (SMART).
 - Desgaste e vida útil do SSD, temperatura e horas ligado.
 - Verificação do sistema de arquivos de cada unidade.
 - Cada disco recebe um veredito: **Boa**, **Atenção** ou **Ruim**.
