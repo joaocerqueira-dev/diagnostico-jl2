@@ -8,6 +8,13 @@ $lhm = $null
 $dll = Join-Path $env:LOCALAPPDATA 'FichaTecnica\sensores\LibreHardwareMonitorLib.dll'
 if (Test-Path $dll) {
     try {
+        # The app's .config accepts other versions of its dependencies; PowerShell has no such file, so find them by name.
+        $pasta = Split-Path $dll
+        [AppDomain]::CurrentDomain.add_AssemblyResolve([ResolveEventHandler]{
+            param($o, $e)
+            $f = [IO.Path]::Combine($pasta, $e.Name.Split(',')[0] + '.dll')
+            if ([IO.File]::Exists($f)) { [Reflection.Assembly]::LoadFrom($f) } else { $null }
+        })
         [void][Reflection.Assembly]::LoadFrom($dll)
         $lhm = New-Object LibreHardwareMonitor.Hardware.Computer
         $lhm.IsCpuEnabled = $true

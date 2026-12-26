@@ -479,3 +479,56 @@ fn chart(ui: &mut egui::Ui, s: &[Sample]) {
     p.text(rect.right_top() + egui::vec2(-12.0, 10.0), egui::Align2::RIGHT_TOP, "● uso do processador", f.clone(), tema::c().accent);
     p.text(rect.right_top() + egui::vec2(-170.0, 10.0), egui::Align2::RIGHT_TOP, "● temperatura", f, tema::c().danger);
 }
+
+/// PowerShell's `-match`, only for what the installer's filters use: literals, `\.`, `\d`, `[a-z]`, `?` and `|`.
+#[cfg(test)]
+fn ps_match(name: &str, pattern: &str) -> bool {
+    fn here(s: &[u8], p: &[u8]) -> bool {
+        let one = |ok: fn(u8, &[u8]) -> bool, len: usize| {
+            let hit = s.first().is_some_and(|c| ok(c.to_ascii_lowercase(), p));
+            let optional = p.get(len) == Some(&b'?');
+            hit && here(&s[1..], &p[len + optional as usize..]) || optional && here(s, &p[len + 1..])
+        };
+        match p {
+            [] => true,
+            [b'\\', b'd', ..] => one(|c, _| c.is_ascii_digit(), 2),
+            [b'\\', b'.', ..] => one(|c, _| c == b'.', 2),
+            [b'[', _, b'-', _, b']', ..] => one(|c, p| (p[1]..=p[3]).contains(&c), 5),
+            [c, ..] => {
+                assert!(c.is_ascii_alphanumeric(), "the test can't read this filter");
+                one(|c, p| c == p[0], 1)
+            }
+        }
+    }
+    pattern.split('|').any(|p| (0..=name.len()).any(|i| here(&name.as_bytes()[i..], p.as_bytes())))
+}
+
+/// Regression: the installer took the .NET 10 package, which Windows PowerShell can't load, and said "instalado".
+#[test]
+fn installer_takes_the_net_framework_package() {
+    let s = include_str!("instalar_sensor.ps1");
+    let filter = |op: &str| s.split_once(&format!("$_.name {op} '")).unwrap().1.split_once('\'').unwrap().0;
+    let (framework, modern) = (filter("-match"), filter("-notmatch"));
+    let pick = |names: &[&'static str]| names.iter().find(|n| ps_match(n, framework)).or(names.iter().find(|n| !ps_match(n, modern))).copied();
+    // Release v0.9.6, in the order GitHub lists it.
+    assert_eq!(pick(&["LibreHardwareMonitor.NET.10.zip", "LibreHardwareMonitor.zip"]), Some("LibreHardwareMonitor.zip"));
+    // Other ways of naming the same two.
+    assert_eq!(pick(&["LibreHardwareMonitor.zip", "LibreHardwareMonitor-net472.zip"]), Some("LibreHardwareMonitor-net472.zip"));
+    assert_eq!(pick(&["LibreHardwareMonitor-net10.0.zip", "LibreHardwareMonitor.NET.4.7.2.zip"]), Some("LibreHardwareMonitor.NET.4.7.2.zip"));
+    // Nothing fits: an error, never the first one that shows up.
+    assert_eq!(pick(&["LibreHardwareMonitor.NET.10.zip", "LibreHardwareMonitor-net8.0.zip", "LibreHardwareMonitor.NET.9.zip"]), None);
+    assert_eq!(s.matches("$asset = ").count(), 2);
+    assert!(s.contains("if (-not $asset) { throw "));
+}
+
+/// The program only says "instalado" after loading the library where it was installed, as the reader does.
+#[test]
+fn installer_says_ok_only_after_loading() {
+    let mut rest = include_str!("instalar_sensor.ps1");
+    // In this order: unpack, put the old version aside, copy, resolve dependencies, load, open, answer.
+    for step in ["Expand-Archive ", "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "add_AssemblyResolve(", "::LoadFrom($dll)", "New-Object LibreHardwareMonitor.Hardware.Computer", ".Open()", "\"OK|", "\"ERRO|"] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
+    }
+    let reader = include_str!("temperatura.ps1");
+    assert!(reader.find("add_AssemblyResolve(").unwrap() < reader.find("::LoadFrom($dll)").unwrap());
+}
