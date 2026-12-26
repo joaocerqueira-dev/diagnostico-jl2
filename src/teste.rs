@@ -1,5 +1,5 @@
 //! Performance / stress test tab: loads every core and records the temperature.
-use super::{Section, card, kv};
+use super::{Item, Section, card, kv};
 use eframe::egui;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -19,8 +19,9 @@ struct Sample {
     cpu: f32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Shared {
+    /// What the test is doing, or was doing when it was canceled.
     phase: String,
     samples: Vec<Sample>,
     rates: Vec<f64>, // multi-core work units per second, one per second
@@ -28,6 +29,10 @@ struct Shared {
     multi: Option<f64>,
     idle_temp: Option<f32>,
     finished: bool,
+    /// "Parar" before the end: nothing measured so far is a result.
+    canceled: bool,
+    /// How many samples there were when the stress ended; 0 if it never started.
+    stress_end: usize,
     note: String,
     source: String,
 }
@@ -212,9 +217,19 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         temp
     };
 
+    let give_up = || {
+        set(&|s| {
+            s.canceled = true;
+            s.finished = true;
+        })
+    };
+
     set(&|s| s.phase = "Medindo a temperatura em repouso...".into());
     let mut idle = None;
     for _ in 0..3 {
+        if stop.load(Relaxed) {
+            return give_up();
+        }
         idle = sample(&sh).or(idle);
     }
     set(&|s| s.idle_temp = idle);
@@ -236,6 +251,9 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     }
     phase_stop.store(true, Relaxed);
     let _ = h.join();
+    if stop.load(Relaxed) {
+        return give_up();
+    }
     let single = ops.load(Relaxed) as f64 / start.elapsed().as_secs_f64();
     set(&|s| s.single = Some(single));
 
@@ -251,7 +269,12 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
     let start = Instant::now();
     let mut last = 0;
     let mut note = String::new();
-    while !stop.load(Relaxed) && start.elapsed() < Duration::from_secs(minutes * 60) {
+    let mut canceled = false;
+    while start.elapsed() < Duration::from_secs(minutes * 60) {
+        if stop.load(Relaxed) {
+            canceled = true;
+            break;
+        }
         set(&|s| s.phase = format!("Estressando todos os {threads} núcleos..."));
         let temp = sample(&sh);
         let now = ops.load(Relaxed);
@@ -268,12 +291,16 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         let _ = h.join();
     }
     let multi = ops.load(Relaxed) as f64 / start.elapsed().as_secs_f64();
-    if stop.load(Relaxed) && note.is_empty() {
-        note = "Teste cancelado.".into();
+    set(&|s| s.stress_end = s.samples.len());
+    if canceled {
+        return give_up();
     }
-    // A few seconds of cool-down so the chart shows the recovery.
+    // A few seconds of cool-down so the chart shows the recovery. The test is over: "Parar" only skips them.
     set(&|s| s.phase = "Resfriando...".into());
     for _ in 0..5 {
+        if stop.load(Relaxed) {
+            break;
+        }
         sample(&sh);
     }
     set(&|s| {
@@ -311,16 +338,84 @@ fn throttle_detects_drop() {
     assert_eq!(throttle_pct(&[1.0; 5]), None);
 }
 
+/// The score tile: value and detail.
+fn score(s: &Shared) -> (String, &'static str) {
+    let points = |p: f64| format!("{:.0}", p * 10.0);
+    match (s.canceled, s.multi, s.single) {
+        (true, ..) => ("—".into(), "teste cancelado"),
+        (_, Some(m), _) => (points(m), "pontos · todos os núcleos"),
+        (_, _, Some(s)) => (points(s), "pontos · 1 núcleo"),
+        _ => ("—".into(), "medindo..."),
+    }
+}
+
+/// The rows of "Resultado". A canceled test has temperatures, but no score and no verdict.
+fn results(s: &Shared) -> Vec<Item> {
+    let mut i = vec![];
+    if let Some(s) = s.single.filter(|_| !s.canceled) {
+        i.push(kv("Pontuação 1 núcleo", format!("{:.0} pontos", s * 10.0)));
+    }
+    if let Some(m) = s.multi.filter(|_| !s.canceled) {
+        i.push(kv("Pontuação todos os núcleos", format!("{:.0} pontos", m * 10.0)));
+    }
+    if let Some(t) = s.idle_temp {
+        i.push(kv("Temperatura em repouso", format!("{t:.0} °C")));
+    }
+    if let Some(t) = max_temp(s) {
+        i.push(kv("Temperatura máxima", format!("{t:.0} °C")));
+        i.push(kv("Fonte da temperatura", &s.source));
+        if let Some(v) = verdict(s) {
+            i.push(kv("Situação", v));
+        }
+    }
+    if let Some(p) = throttle_pct(&s.rates).filter(|_| !s.canceled) {
+        i.push(kv(
+            "Queda de desempenho por calor",
+            if p > 10.0 { format!("Atenção - caiu {p:.0}% durante o teste (provável superaquecimento)") } else { "Boa - desempenho estável".into() },
+        ));
+    }
+    let mut notes = vec![];
+    if s.canceled {
+        notes.push("Teste cancelado antes do fim, por isso não há pontuação.");
+    }
+    if !s.note.is_empty() {
+        notes.push(&s.note);
+    }
+    if unseen_stress(s) {
+        notes.push("O estresse terminou sem leitura da temperatura. Enquanto ela faltou, a parada automática a 100 °C ficou sem efeito, e a máxima pode ter sido maior que a mostrada.");
+    }
+    if !notes.is_empty() {
+        i.push(kv("Observação", notes.join(" ")));
+    }
+    i
+}
+
+/// Whether there was a temperature at the end of these samples. Up to two late ones are normal.
+fn seen(samples: &[Sample]) -> bool {
+    samples.iter().rev().take(3).any(|x| x.temp.is_some())
+}
+
+/// The computer has a sensor, but the stress ended without it: how hot it got, nobody knows. A reading that only comes
+/// back in the cool-down says nothing about the stress.
+fn unseen_stress(s: &Shared) -> bool {
+    !s.rates.is_empty() && s.stress_end > 0 && max_temp(s).is_some() && !seen(&s.samples[..s.stress_end])
+}
+
+/// What the maximum temperature says about the computer. If it may have got hotter unseen, only a bad verdict stands.
+fn verdict(s: &Shared) -> Option<&'static str> {
+    let v = max_temp(s).filter(|_| !s.canceled).map(verdict_temp)?;
+    let unseen = unseen_stress(s) || !s.finished && !seen(&s.samples);
+    (!unseen || !matches!(v, "Boa" | "Normal")).then_some(v)
+}
+
+fn max_temp(s: &Shared) -> Option<f32> {
+    s.samples.iter().filter_map(|s| s.temp).reduce(f32::max)
+}
+
 impl Teste {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let sh = self.shared.lock().unwrap();
-        let samples = sh.samples.clone();
-        let finished = sh.finished;
-        let phase = sh.phase.clone();
-        let rates = sh.rates.clone();
-        let (single, multi, idle, note, source) = (sh.single, sh.multi, sh.idle_temp, sh.note.clone(), sh.source.clone());
-        drop(sh);
-        if finished {
+        let sh = self.shared.lock().unwrap().clone();
+        if sh.finished {
             self.running = false;
         }
 
@@ -374,8 +469,8 @@ impl Teste {
             });
             return;
         }
-        let max_temp = samples.iter().filter_map(|s| s.temp).reduce(f32::max);
-        let cur = samples.last().copied();
+        let max_temp = max_temp(&sh);
+        let cur = sh.samples.last().copied();
         egui::ScrollArea::vertical().id_salt("teste").show(ui, |ui| {
             // Progress strip
             tema::card_frame().inner_margin(14).show(ui, |ui| {
@@ -383,31 +478,38 @@ impl Teste {
                 ui.horizontal(|ui| {
                     if self.running {
                         ui.add(egui::Spinner::new().color(tema::c().accent));
+                    } else if sh.canceled {
+                        tema::inline(ui, "close", tema::c().muted);
                     } else {
                         tema::inline(ui, "circle-check", tema::c().success);
                     }
-                    ui.label(egui::RichText::new(&phase).family(tema::bold()));
+                    ui.label(egui::RichText::new(if sh.canceled { "Cancelado" } else { &sh.phase }).family(tema::bold()));
                     let total = 3 + SINGLE_SECS + self.minutes * 60 + 5;
-                    let el = if self.running { self.started.unwrap().elapsed().as_secs().min(total) } else { total };
+                    let el = if self.running {
+                        self.started.unwrap().elapsed().as_secs().min(total)
+                    } else if sh.canceled {
+                        cur.map_or(0, |s| s.t as u64).min(total) // where it stopped
+                    } else {
+                        total
+                    };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new(format!("{}:{:02}", el / 60, el % 60)).color(tema::c().muted));
                         ui.add(egui::ProgressBar::new(el as f32 / total as f32).desired_width(ui.available_width().min(380.0)).fill(tema::c().accent).corner_radius(6));
                     });
                 });
                 ui.add_space(12.0);
-                let step = ["repouso", "1 núcleo", "Estressando", "Resfriando", "Concluído"].iter().rposition(|k| phase.contains(k)).unwrap_or(0);
+                let step = ["repouso", "1 núcleo", "Estressando", "Resfriando", "Concluído"].iter().rposition(|k| sh.phase.contains(k)).unwrap_or(0);
                 tema::stepper(ui, &["Repouso", "1 núcleo", "Todos os núcleos", "Resfriamento", "Concluído"], step);
             });
             ui.add_space(14.0);
 
             let w = (ui.available_width() - 14.0 * 3.0) / 4.0;
-            let score = multi.or(single).map(|s| format!("{:.0}", s * 10.0)).unwrap_or("—".into());
-            let score_sub = if multi.is_some() { "pontos · todos os núcleos" } else if single.is_some() { "pontos · 1 núcleo" } else { "medindo..." };
+            let (score, score_sub) = score(&sh);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let t = |o: Option<f32>| o.map(|t| format!("{t:.0} °C")).unwrap_or("—".into());
-                tema::tile(ui, "thermometer", "Temperatura agora", &t(cur.and_then(|s| s.temp)), &source, w);
-                tema::tile(ui, "flame", "Temperatura máxima", &t(max_temp), max_temp.map(verdict_temp).unwrap_or(""), w);
+                tema::tile(ui, "thermometer", "Temperatura agora", &t(cur.and_then(|s| s.temp)), &sh.source, w);
+                tema::tile(ui, "flame", "Temperatura máxima", &t(max_temp), verdict(&sh).unwrap_or(""), w);
                 tema::tile(ui, "cpu", "Uso do processador", &cur.map(|s| format!("{:.0}%", s.cpu)).unwrap_or("—".into()), "", w);
                 tema::tile(ui, "trophy", "Pontuação", &score, score_sub, w);
             });
@@ -419,8 +521,8 @@ impl Teste {
                     ui.label(egui::RichText::new("Temperatura e uso ao longo do teste").size(16.0).family(tema::bold()));
                 });
                 ui.add_space(8.0);
-                chart(ui, &samples);
-                if samples.len() > 3 && samples.iter().all(|s| s.temp.is_none()) {
+                chart(ui, &sh.samples);
+                if sh.samples.len() > 3 && sh.samples.iter().all(|s| s.temp.is_none()) {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         tema::inline(ui, "triangle-warning", tema::c().warning);
@@ -434,40 +536,11 @@ impl Teste {
                 }
             });
             ui.add_space(14.0);
-            self.results(ui, finished, single, multi, idle, max_temp, &source, &rates, note);
+            if sh.finished {
+                ui.add_space(8.0);
+                card(ui, &Section { t: "Resultado".into(), i: results(&sh) }, 2000);
+            }
         });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn results(&mut self, ui: &mut egui::Ui, finished: bool, single: Option<f64>, multi: Option<f64>, idle: Option<f32>, max_temp: Option<f32>, source: &str, rates: &[f64], note: String) {
-        if finished {
-            ui.add_space(8.0);
-            let mut i = vec![];
-            if let Some(s) = single {
-                i.push(kv("Pontuação 1 núcleo", format!("{:.0} pontos", s * 10.0)));
-            }
-            if let Some(m) = multi {
-                i.push(kv("Pontuação todos os núcleos", format!("{:.0} pontos", m * 10.0)));
-            }
-            if let Some(t) = idle {
-                i.push(kv("Temperatura em repouso", format!("{t:.0} °C")));
-            }
-            if let Some(t) = max_temp {
-                i.push(kv("Temperatura máxima", format!("{t:.0} °C")));
-                i.push(kv("Fonte da temperatura", source));
-                i.push(kv("Situação", verdict_temp(t)));
-            }
-            if let Some(p) = throttle_pct(rates) {
-                i.push(kv(
-                    "Queda de desempenho por calor",
-                    if p > 10.0 { format!("Atenção - caiu {p:.0}% durante o teste (provável superaquecimento)") } else { "Boa - desempenho estável".into() },
-                ));
-            }
-            if !note.is_empty() {
-                i.push(kv("Observação", note));
-            }
-            card(ui, &Section { t: "Resultado".into(), i }, 2000);
-        }
     }
 }
 
@@ -584,4 +657,134 @@ fn installer_says_ok_only_after_loading() {
     }
     let reader = include_str!("temperatura.ps1");
     assert!(reader.find("add_AssemblyResolve(").unwrap() < reader.find("::LoadFrom($dll)").unwrap());
+}
+
+/// What the tab shows for this test.
+#[cfg(test)]
+fn screen(shared: Shared) -> String {
+    let mut w = super::Window::new(2);
+    w.app.teste = Teste { shared: Arc::new(Mutex::new(shared)), started: Some(Instant::now()), running: true, ..Default::default() };
+    w.texts()
+}
+
+/// Regression: "Parar" right at the start still ran for 8 seconds and ended in "0 pontos" and "Concluído".
+#[test]
+fn canceling_is_quick_and_gives_no_result() {
+    let sh = Arc::new(Mutex::new(Shared::default()));
+    let t0 = Instant::now();
+    run(1, Arc::new(AtomicBool::new(true)), sh.clone(), egui::Context::default());
+    assert!(t0.elapsed().as_secs() < 4, "{:?}", t0.elapsed());
+    let texts = screen(std::mem::take(&mut *sh.lock().unwrap()));
+    assert!(!texts.contains("pontos"), "{texts}");
+    assert!(texts.contains("Cancelado") && texts.contains("Teste cancelado"), "{texts}");
+    // Only the name of the last step.
+    assert_eq!(texts.lines().filter(|l| *l == "Concluído").count(), 1, "{texts}");
+    assert!(texts.contains("Testar novamente"), "{texts}");
+}
+
+/// Stressed for 30 s with 5 s of cool-down, or canceled at the end of the 30.
+#[cfg(test)]
+fn after_stress(canceled: bool) -> Shared {
+    Shared {
+        phase: if canceled { "Estressando todos os 4 núcleos..." } else { "Concluído" }.into(),
+        samples: (0..if canceled { 41 } else { 46 }).map(|t| Sample { t: t as f32, temp: Some(60.0), cpu: 100.0 }).collect(),
+        rates: vec![100.0; 30],
+        single: Some(50.0),
+        multi: (!canceled).then_some(100.0),
+        idle_temp: Some(40.0),
+        stress_end: 41,
+        finished: true,
+        canceled,
+        ..Default::default()
+    }
+}
+
+/// Regression: canceled in the middle, it showed a partial score, "Situação: Boa" and "desempenho estável".
+#[test]
+fn only_a_finished_test_has_score_and_verdict() {
+    let keys = |s: &Shared| results(s).into_iter().map(|i| i.k).collect::<Vec<_>>();
+    let measured = ["Pontuação 1 núcleo", "Pontuação todos os núcleos", "Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Situação", "Queda de desempenho por calor"];
+    let done = after_stress(false);
+    assert_eq!(keys(&done), measured);
+    assert_eq!(score(&done), ("1000".into(), "pontos · todos os núcleos"));
+    // Stopped by the 100 °C limit: what it measured counts.
+    let safety = Shared { note: "Teste interrompido por segurança".into(), ..done };
+    assert_eq!(keys(&safety), [&measured[..], &["Observação"]].concat());
+    let canceled = after_stress(true);
+    assert_eq!(keys(&canceled), ["Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Observação"]);
+    assert_eq!(score(&canceled), ("—".into(), "teste cancelado"));
+    let texts = screen(canceled);
+    assert!(!texts.contains("Boa") && !texts.contains("Normal") && !texts.contains("pontos"), "{texts}");
+    // Stopped at 0:40 of the 3 minutes, not at the end.
+    assert!(texts.lines().any(|l| l == "0:40"), "{texts}");
+}
+
+/// Without a temperature the 100 °C limit does nothing, and the person has to know.
+#[test]
+fn a_stress_that_ended_unseen_is_told() {
+    let row = |s: &Shared, k: &str| results(s).into_iter().find(|i| i.k == k).map(|i| i.v);
+    let without = |mut s: Shared, range: std::ops::Range<usize>| {
+        s.samples[range].iter_mut().for_each(|x| x.temp = None);
+        s
+    };
+    let told = |s: &Shared| row(s, "Observação").is_some_and(|n| n.contains("a parada automática a 100 °C ficou sem efeito"));
+    // Samples: 0..3 at rest, 3..11 with one core, 11..41 in the stress, 41..46 cooling down.
+    for (missing, seen, what) in [
+        (0..0, true, "nothing"),
+        (20..35, true, "came back in the stress"),
+        (39..41, true, "two late samples"),
+        (39..46, true, "two late samples and the cool-down"),
+        (41..46, true, "only the cool-down"),
+        (38..41, false, "three samples"),
+        (20..46, false, "never came back"),
+        (14..41, false, "came back in the cool-down"),
+        (3..41, false, "the whole stress"),
+        (0..41, false, "the first one came in the cool-down"),
+    ] {
+        let s = without(after_stress(false), missing);
+        assert_eq!((told(&s), row(&s, "Situação").as_deref()), (!seen, seen.then_some("Boa")), "missing: {what}");
+    }
+    // No sensor at all: the tab already says so in another place.
+    let none = without(after_stress(false), 0..46);
+    assert_eq!((row(&none, "Observação"), row(&none, "Situação")), (None, None));
+    // Canceled in the stress, both are told; canceled before it, there was no stress to talk about.
+    let canceled = without(after_stress(true), 20..41);
+    assert!(told(&canceled) && row(&canceled, "Observação").unwrap().contains("Teste cancelado"));
+    for stress_end in [0, 11] {
+        let mut s = without(after_stress(true), 3..11);
+        s.samples.truncate(11);
+        s.rates.clear();
+        s.stress_end = stress_end;
+        assert!(!told(&s), "stress_end {stress_end}");
+    }
+    // Stopped by the limit: it was seen, whatever came later.
+    let mut safety = Shared { note: "Teste interrompido por segurança".into(), ..without(after_stress(false), 41..46) };
+    safety.samples[40].temp = Some(100.0);
+    assert_eq!((told(&safety), row(&safety, "Situação").as_deref()), (false, Some("Ruim")));
+    // What wasn't seen may have been hotter: the maximum can condemn, but not absolve.
+    for (max, whole, lost) in [(60.0, "Boa", None), (80.0, "Normal", None), (90.0, "Atenção", Some("Atenção")), (97.0, "Ruim", Some("Ruim"))] {
+        let mut s = after_stress(false);
+        s.samples[15].temp = Some(max);
+        assert_eq!(row(&s, "Situação").as_deref(), Some(whole));
+        let s = without(s, 20..41);
+        assert_eq!(row(&s, "Situação").as_deref(), lost);
+        assert_eq!(tile_verdict(s), lost);
+    }
+    // While it runs, the tile doesn't say "Boa" with no temperature for more than two samples.
+    let running = |samples: usize, stress_end: usize, missing: std::ops::Range<usize>| {
+        let mut s = without(after_stress(false), missing);
+        s.samples.truncate(samples);
+        tile_verdict(Shared { finished: false, stress_end, ..s })
+    };
+    assert_eq!(running(30, 0, 28..30), Some("Boa"));
+    assert_eq!(running(30, 0, 27..30), None);
+    assert_eq!(running(44, 41, 41..44), None, "cooling down");
+    assert_eq!(running(44, 41, 20..41), None, "back in the cool-down");
+}
+
+/// The verdict on the screen, wherever it is.
+#[cfg(test)]
+fn tile_verdict(s: Shared) -> Option<&'static str> {
+    let texts = screen(s);
+    ["Boa", "Normal", "Atenção", "Ruim"].into_iter().find(|v| texts.lines().any(|l| l == *v))
 }
