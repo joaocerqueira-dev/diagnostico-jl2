@@ -298,7 +298,7 @@ impl eframe::App for App {
         self.backup.usb_writing = self.usb.writing();
         let working = self.usb.writing() || self.backup.running();
         WORKING.store(working, Relaxed);
-        self.saude.speed.poll();
+        self.saude.speed.poll(ctx);
         self.saude.speed.blocked = working || self.teste.running();
         if !working {
             match self.closing {

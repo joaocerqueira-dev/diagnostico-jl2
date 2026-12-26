@@ -25,10 +25,19 @@ struct Plan {
     rounds: usize,
     /// Above it something else answered, not the drive.
     max_mbps: f64,
+    read: fn(&File, &mut [u8], u64) -> io::Result<()>,
 }
 
 /// The ceiling is PCIe 5.0 x4, the fastest connection a drive has.
-const PLAN: Plan = Plan { size: 1 << 30, min: 512 << 20, write_limit: Duration::from_secs(30), round: Duration::from_secs(5), rounds: 3, max_mbps: 15_754.0 };
+const PLAN: Plan = Plan { size: 1 << 30, min: 512 << 20, write_limit: Duration::from_secs(30), round: Duration::from_secs(5), rounds: 3, max_mbps: 15_754.0, read: read_at };
+
+/// SATA III. The analysis knows when a disk is a "HD" or a "SSD" that isn't NVMe.
+const SATA_MBPS: f64 = 600.0;
+
+/// How long the disk has to give back what was asked, after "Parar". Then the test is left behind.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+/// The same without "Parar": the longest phase is the writing, 30 s.
+const PHASE_LIMIT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, PartialEq)]
 enum End {
@@ -55,7 +64,7 @@ fn possible(r: Rate, plan: &Plan) -> Result<Rate, End> {
     if r.mbps > 0.0 && r.mbps <= plan.max_mbps {
         Ok(r)
     } else {
-        Err(End::Failed("Medição inválida: o resultado é impossível para um disco. Tente de novo.".into()))
+        Err(End::Failed("Medição inválida: o resultado é impossível para este disco. Algum cache pode ter respondido no lugar dele.".into()))
     }
 }
 
@@ -221,7 +230,7 @@ fn read(path: &Path, size: u64, block: usize, queue: usize, random: bool, plan: 
                         let mut ops = 0;
                         while start.elapsed() < plan.round && !stop.load(Relaxed) {
                             let n = if random { next_random(seed) } else { next.fetch_add(1, Relaxed) };
-                            read_at(file, buf.get(), n % blocks * block as u64)?;
+                            (plan.read)(file, buf.get(), n % blocks * block as u64)?;
                             ops += 1;
                         }
                         Ok(ops)
@@ -281,26 +290,38 @@ fn name(root: &Path) -> String {
     if s.len() > 1 { s.trim_end_matches('\\').to_string() } else { s }
 }
 
-fn run(root: &Path, stop: &AtomicBool, say: &dyn Fn(String)) -> Result<Speeds, End> {
+fn run(root: &Path, max_mbps: f64, stop: &AtomicBool, say: &dyn Fn(String)) -> Result<Speeds, End> {
     let (_, free, total) = units().into_iter().find(|u| u.0 == root).ok_or(End::Failed("Unidade não encontrada.".into()))?;
     room(free, total)?;
     // The root of the Windows drive may refuse files.
     let mut dirs = vec![root.to_path_buf()];
     dirs.extend(Some(std::env::temp_dir()).filter(|t| t.starts_with(root)));
-    measure(&dirs, &PLAN, stop, say)
+    measure(&dirs, &Plan { max_mbps, ..PLAN }, stop, say)
 }
 
-/// The worst verdict the analysis gave to the disks where this drive letter is.
-fn verdict<'a>(report: &'a [Section], unit: &str) -> Option<&'a str> {
+/// What the analysis says, in this row, of the disks where this drive letter is.
+fn rows<'a>(report: &'a [Section], unit: &str, row: &str) -> Vec<&'a str> {
     let value = |s: &'a Section, k: &str| s.i.iter().find(|i| i.k == k).map(|i| i.v.as_str());
-    let all: Vec<_> = report.iter().filter(|s| value(s, "Unidades").is_some_and(|v| v.split(' ').any(|u| u.eq_ignore_ascii_case(unit)))).filter_map(|s| value(s, "Situação")).collect();
+    report.iter().filter(|s| value(s, "Unidades").is_some_and(|v| v.split(' ').any(|u| u.eq_ignore_ascii_case(unit)))).map(|s| value(s, row).unwrap_or("")).collect()
+}
+
+/// The fastest this drive can be. Several disks together may pass the limit of one.
+fn ceiling(report: &[Section], unit: &str) -> f64 {
+    if matches!(rows(report, unit, "Tipo")[..], ["HD" | "SSD"]) { SATA_MBPS } else { PLAN.max_mbps }
+}
+
+/// The worst verdict the analysis gave to those disks.
+fn verdict<'a>(report: &'a [Section], unit: &str) -> Option<&'a str> {
+    let all = rows(report, unit, "Situação");
     ["Ruim", "Atenção"].into_iter().find(|v| all.contains(v)).or(all.first().copied())
 }
 
 struct Job {
     unit: String,
-    phase: Arc<Mutex<String>>,
+    /// What it is doing and since when.
+    phase: Arc<Mutex<(String, Instant)>>,
     stop: Arc<AtomicBool>,
+    stopped: Option<Instant>,
     rx: Receiver<Result<Speeds, End>>,
 }
 
@@ -312,6 +333,8 @@ pub struct Velocidade {
     /// The disk isn't well and the person wants the test anyway.
     agree: bool,
     job: Option<Job>,
+    /// A test the disk never answered. Its result is thrown away, but no other starts before it ends.
+    stuck: Option<Receiver<Result<Speeds, End>>>,
     last: Option<(String, Result<Speeds, End>)>,
     /// Something else is using the disks or the processor. Set by `App` before each frame.
     pub(super) blocked: bool,
@@ -322,12 +345,24 @@ impl Velocidade {
         self.job.is_some()
     }
 
-    /// Notices the end of the test, whatever tab is open.
-    pub fn poll(&mut self) {
+    /// Notices the end of the test, or that the disk stopped answering, whatever tab is open.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        self.stuck.take_if(|rx| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         let Some(job) = &self.job else { return };
         let end = match job.rx.try_recv() {
             Ok(end) => end,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => {
+                if job.stopped.is_none_or(|t| t.elapsed() < STOP_LIMIT) && lk(&job.phase).1.elapsed() < PHASE_LIMIT {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    return;
+                }
+                // The other tabs, the backup above all, can't wait for a disk that may never answer.
+                job.stop.store(true, Relaxed);
+                let why = "O disco parou de responder durante o teste. Pode ser defeito: faça backup agora.";
+                self.last = Some((job.unit.clone(), Err(End::Failed(why.into()))));
+                self.stuck = self.job.take().map(|job| job.rx);
+                return;
+            }
             Err(TryRecvError::Disconnected) => Err(End::Failed("O teste parou por um erro do programa.".into())),
         };
         self.last = Some((job.unit.clone(), end));
@@ -340,19 +375,21 @@ impl Velocidade {
             Some("Atenção") => self.agree,
             _ => true,
         };
-        healthy && !self.blocked && !self.running() && self.units.as_ref().is_some_and(|u| self.unit < u.len())
+        healthy && !self.blocked && !self.running() && self.stuck.is_none() && self.units.as_ref().is_some_and(|u| self.unit < u.len())
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, report: &[Section]) {
         let Some(root) = self.units.as_ref().and_then(|u| u.get(self.unit)).cloned() else { return };
         let (tx, rx) = channel();
-        let (phase, stop) = (Arc::new(Mutex::new("Preparando...".to_string())), Arc::new(AtomicBool::new(false)));
-        self.job = Some(Job { unit: name(&root), phase: phase.clone(), stop: stop.clone(), rx });
+        let (phase, stop) = (Arc::new(Mutex::new(("Preparando...".to_string(), Instant::now()))), Arc::new(AtomicBool::new(false)));
+        let unit = name(&root);
+        let max_mbps = ceiling(report, &unit);
+        self.job = Some(Job { unit, phase: phase.clone(), stop: stop.clone(), stopped: None, rx });
         self.last = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let end = run(&root, &stop, &|text| {
-                *lk(&phase) = text;
+            let end = run(&root, max_mbps, &stop, &|text| {
+                *lk(&phase) = (text, Instant::now());
                 ctx.request_repaint();
             });
             let _ = tx.send(end);
@@ -382,13 +419,14 @@ impl Velocidade {
             ui.label(egui::RichText::new("Grava um arquivo temporário de 1 GiB, lê de volta e apaga no fim. Leva cerca de 1 minuto; feche os outros programas antes. Compare com o que o fabricante promete para o modelo.").color(tema::c().muted));
             ui.label(egui::RichText::new("“4K” são arquivos pequenos: é o que mais pesa no uso do dia a dia.").color(tema::c().muted));
             ui.add_space(10.0);
-            if let Some(job) = &self.job {
-                let stopping = job.stop.load(Relaxed);
+            if let Some(job) = &mut self.job {
+                let stopping = job.stopped.is_some();
                 ui.horizontal_wrapped(|ui| {
                     ui.add(egui::Spinner::new().color(tema::c().accent));
-                    ui.label(if stopping { "Parando: aguardando o disco responder...".into() } else { format!("{} - {}", job.unit, lk(&job.phase)) });
+                    ui.label(if stopping { "Parando: aguardando o disco responder...".into() } else { format!("{} - {}", job.unit, lk(&job.phase).0) });
                     if ui.add_enabled(!stopping, tema::danger("stop", "Parar")).clicked() {
                         job.stop.store(true, Relaxed);
+                        job.stopped = Some(Instant::now());
                     }
                 });
                 return;
@@ -421,7 +459,10 @@ impl Velocidade {
             }
             ui.add_space(8.0);
             if ui.add_enabled(self.can_start(verdict), tema::secondary("play", "Testar velocidade")).clicked() {
-                self.start(ui.ctx());
+                self.start(ui.ctx(), report);
+            }
+            if self.stuck.is_some() {
+                ui.label("O teste anterior ainda espera o disco. Um novo só começa quando ele responder.");
             }
             match &self.last {
                 Some((unit, Err(End::Canceled))) => drop(ui.label(format!("Teste de {unit} cancelado: não há resultado."))),
@@ -445,7 +486,7 @@ fn folder(what: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-const SMALL: Plan = Plan { size: 8 << 20, min: 8 << 20, write_limit: Duration::from_secs(30), round: Duration::from_millis(20), rounds: 2, max_mbps: f64::INFINITY }; // here the memory answers
+const SMALL: Plan = Plan { size: 8 << 20, min: 8 << 20, write_limit: Duration::from_secs(30), round: Duration::from_millis(20), rounds: 2, max_mbps: f64::INFINITY, read: read_at }; // here the memory answers
 
 #[test]
 fn speed_math() {
@@ -551,7 +592,7 @@ impl Velocidade {
     /// A test in progress that never touches a disk; dropping the sender ends it.
     pub fn fake_job(&mut self) -> impl FnOnce() + use<> {
         let (tx, rx) = channel();
-        self.job = Some(Job { unit: "C:".into(), phase: Default::default(), stop: Default::default(), rx });
+        self.job = Some(Job { unit: "C:".into(), phase: Arc::new(Mutex::new((String::new(), Instant::now()))), stop: Default::default(), stopped: None, rx });
         move || drop(tx.send(Err(End::Canceled)))
     }
 }
@@ -589,4 +630,102 @@ fn only_a_finished_test_shows_numbers() {
         let texts = super::usb::screen_texts(|ui| v.ui(ui, &[]));
         assert!(texts.contains(text) && !texts.contains("MB/s"), "{texts}");
     }
+}
+
+/// The numbers are of what their labels say: 8 requests at the same time, then 1; and small blocks all over the file.
+#[test]
+fn reads_are_the_ones_on_the_label() {
+    // For each round: what the screen said, the most requests at the same time, and where each one read.
+    static ROUNDS: Mutex<Vec<(String, usize, Vec<(usize, u64)>)>> = Mutex::new(vec![]);
+    static NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn spy(f: &File, buf: &mut [u8], pos: u64) -> io::Result<()> {
+        let together = NOW.fetch_add(1, Relaxed) + 1;
+        std::thread::sleep(Duration::from_millis(2));
+        let mut all = ROUNDS.lock().unwrap();
+        let round = all.last_mut().unwrap();
+        round.1 = round.1.max(together);
+        round.2.push((buf.len(), pos));
+        drop(all);
+        NOW.fetch_sub(1, Relaxed);
+        read_at(f, buf, pos)
+    }
+    let dir = folder("rotulos");
+    let plan = Plan { round: Duration::from_millis(150), read: spy, ..SMALL };
+    measure(&[dir.clone()], &plan, &AtomicBool::new(false), &|t| ROUNDS.lock().unwrap().push((t, 0, vec![]))).unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let all = ROUNDS.lock().unwrap();
+    let reads: Vec<_> = all.iter().filter(|r| r.0.starts_with("Lendo")).collect();
+    assert_eq!(reads.len(), 9);
+    for (n, (text, together, at)) in reads.into_iter().enumerate() {
+        let (queue, block, order) = [(8, MIB, "em sequência"), (1, MIB, "em sequência"), (1, PAGE, "ao acaso")][n / 3];
+        assert!(text.contains(order) && text.contains(&format!("(fila {queue})")), "{text}");
+        assert_eq!(*together, queue, "{text}");
+        assert!(at.len() > 5 && at.iter().all(|(len, pos)| *len == block && pos % block as u64 == 0), "{text}");
+        let next = at.windows(2).filter(|w| w[1].1 == (w[0].1 + block as u64) % SMALL.size).count();
+        match (queue, block) {
+            (8, _) => {}
+            (_, MIB) => assert_eq!(next, at.len() - 1, "{text}"),
+            _ => assert!(next < at.len() / 4 && at.iter().any(|a| a.1 > SMALL.size / 2), "{text}: {at:?}"),
+        }
+    }
+}
+
+/// Without the letters of each disk nobody would know that the drive to test is on the "Ruim" one.
+#[test]
+fn the_analysis_tells_the_letters_of_each_disk() {
+    let s = include_str!("saude.ps1");
+    let disk = s.split_once("Sec ('Disco {0} - {1}' -f $i, $dd.Model) @(\n").unwrap().1.split_once("\n        )\n").unwrap().0;
+    let row = disk.lines().find_map(|l| l.trim().strip_prefix("KV 'Unidades' ")).expect("no letters");
+    assert_eq!(row, "(($dd | Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition | Get-CimAssociatedInstance -ResultClassName Win32_LogicalDisk).DeviceID -join ' ')");
+    assert!(disk.contains("KV 'Situação' $sit") && disk.contains("KV 'Tipo' $tipo"));
+}
+
+/// Nothing passes the connection of the disk.
+#[test]
+fn the_ceiling_depends_on_the_disk() {
+    let typed = |letters: &str, tipo: &str| {
+        let mut s = disk(letters, "Boa");
+        s.i.push(kv("Tipo", tipo));
+        s
+    };
+    let report = [typed("C:", "SSD NVMe"), typed("D:", "HD"), typed("E: S:", "SSD"), typed("F:", ""), typed("S:", "SSD"), disk("G:", "Boa")];
+    assert_eq!(["C:", "D:", "E:", "F:", "G:", "S:", "X:"].map(|u| ceiling(&report, u)), [15_754.0, 600.0, 600.0, 15_754.0, 15_754.0, 15_754.0, 15_754.0]);
+    let sata = Plan { max_mbps: SATA_MBPS, ..PLAN };
+    assert!(possible(rate(560, 1_000_000, 1.0), &sata).is_ok() && possible(rate(2000, 1_000_000, 1.0), &sata).is_err());
+}
+
+/// Regression: a read that Windows never gives back held the other tabs, the backup too, until the program closed.
+#[test]
+fn a_disk_that_stops_answering_frees_the_program() {
+    let ctx = egui::Context::default();
+    let ago = |limit: Duration, more: i64| Instant::now() - Duration::from_millis((limit.as_millis() as i64 + more) as u64);
+    for by_hand in [true, false] {
+        let mut v = Velocidade::fake(&["C:\\"]);
+        let end = v.fake_job();
+        let stop = v.job.as_ref().unwrap().stop.clone();
+        let since = |v: &mut Velocidade, more| {
+            let job = v.job.as_mut().unwrap();
+            if by_hand { job.stopped = Some(ago(STOP_LIMIT, more)) } else { lk(&job.phase).1 = ago(PHASE_LIMIT, more) }
+            v.poll(&ctx);
+        };
+        since(&mut v, -2000);
+        assert!(v.running(), "a slow disk still has time");
+        since(&mut v, 0);
+        assert!(!v.running() && stop.load(Relaxed) && !v.can_start(Some("Boa")));
+        let texts = super::usb::screen_texts(|ui| v.ui(ui, &[]));
+        assert!(texts.contains("parou de responder") && texts.contains("faça backup agora") && texts.contains("ainda espera o disco"), "{texts}");
+        // The disk answered after all: another test may start, and the old one says nothing.
+        end();
+        v.poll(&ctx);
+        assert!(v.can_start(Some("Boa")) && matches!(&v.last, Some((_, Err(End::Failed(why)))) if why.contains("parou de responder")));
+    }
+}
+
+/// The thread died without a word: the test is over, with an error.
+#[test]
+fn a_dead_test_ends() {
+    let mut v = Velocidade::fake(&["C:\\"]);
+    drop(v.fake_job());
+    v.poll(&egui::Context::default());
+    assert!(!v.running() && v.can_start(None) && matches!(v.last, Some((_, Err(End::Failed(_))))));
 }
