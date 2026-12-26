@@ -310,3 +310,53 @@ fn a_value_below_the_makers_limit_is_bad() {
     // The same block twice has no limits in it.
     assert!(f.contains("-or \"$v\" -eq \"$t\") { return }"));
 }
+
+/// Regression: the hours came from a counter of Windows that stops at 65,535, and any byte was a temperature.
+#[test]
+fn hours_and_temperature_come_from_the_drive() {
+    let s = include_str!("saude.ps1");
+    assert!(s.contains("$horas = if ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }"));
+    assert!(s.contains("if ($horas -gt 201480) { $horas = $null }"));
+    assert!(s.contains("$temp = @($rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]"));
+}
+
+/// The life left in a SATA SSD, from the attribute of its maker and only when Windows says nothing.
+#[test]
+fn sata_life_left_depends_on_the_maker() {
+    let s = include_str!("saude.ps1");
+    let block = s.split_once("$vida = if ($tipo -eq 'SSD' -and -not $wear) {").unwrap().1.split_once("$null -ne $vida").unwrap().0;
+    // What a pattern of the script matches, for the few signs it uses.
+    let matches = |pattern: &str, model: &str| {
+        pattern.split("|^").any(|p| match p.trim_start_matches('^') {
+            "(Crucial|Micron|MTFD|CT\\d.*SSD)" => ["Crucial", "Micron", "MTFD"].iter().any(|m| model.starts_with(m)) || model.starts_with("CT") && model.contains("SSD"),
+            "WDC? " => model.starts_with("WD ") || model.starts_with("WDC "),
+            "SanDisk (SDSSD[AH]|SSD PLUS)" => ["SDSSDA", "SDSSDH", "SSD PLUS"].iter().any(|m| model.starts_with(&format!("SanDisk {m}"))),
+            "KINGSTON +SA400" => model.strip_prefix("KINGSTON ").is_some_and(|m| m.trim_start().starts_with("SA400")),
+            plain => model.to_lowercase().starts_with(&plain.to_lowercase()),
+        })
+    };
+    let attribute = |model: &str| {
+        let line = block.lines().find(|l| l.trim().strip_prefix('\'').and_then(|l| l.split_once("' {")).is_some_and(|(p, _)| matches(p, model)))?;
+        ["177", "202", "233", "231", "230"].into_iter().find(|n| line.contains(n))
+    };
+    for (model, id) in [
+        ("Samsung SSD 860 EVO 500GB", Some("177")),
+        ("SAMSUNG MZ7LN256HAJQ-000L1", Some("177")),
+        ("CT500MX500SSD1", Some("202")),
+        ("INTEL SSDSC2KW256G8", Some("233")),
+        ("KINGSTON SA400S37240G", Some("231")),
+        ("KINGSTON  SA400S37480G", Some("231")),
+        ("WDC WDS240G2G0A-00JH30", Some("230")),
+        ("SanDisk SDSSDA240G", Some("230")),
+        // There the attribute has another meaning, or wasn't checked.
+        ("KINGSTON SKC600256G", None),
+        ("SanDisk SDSSDP128G", None),
+        ("SanDisk SDSSDX120GG25", None),
+        ("ADATA SU650", None),
+        ("", None),
+    ] {
+        assert_eq!(attribute(model), id, "{model}");
+    }
+    assert!(block.contains("if ($vida -gt 100) { $vida = $null }"));
+    assert_eq!([verdict(&[("$vida", "0")]), verdict(&[("$vida", "1")]), verdict(&[])], ["Ruim", "", ""]);
+}

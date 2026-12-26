@@ -25,6 +25,7 @@ function SmartAttrs($bytes) {
         [uint64]$raw = 0
         for ($b = 5; $b -ge 0; $b--) { $raw = $raw * 256 + [uint64]$bytes[$o + 5 + $b] }
         $a[$id] = $raw
+        $a["n$id"] = [int]$bytes[$o + 3]  # normalized
     }
     $a
 }
@@ -63,11 +64,25 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         # Both may count the same errors, and a drive may keep only one of them up to date: the greater, not the sum.
         $incorr = if ($hd) { @((Conta $at[198]), (Conta $at[187]) | Where-Object { $null -ne $_ } | Sort-Object -Descending)[0] }
         $crc = if ($hd -or $dd.Model -notmatch 'OCZ') { $at[199] }  # there it's the data written
-        $horas = if ($rc.PowerOnHours) { $rc.PowerOnHours } elseif ($at[9]) { $at[9] % 4294967296 } else { $null }
-        $temp = if ($rc.Temperature) { $rc.Temperature } elseif ($at[194]) { $at[194] % 256 } else { $null }
+        # The drive's own count (24 bits) first: the one of Windows stops at 65535. More than 23 years, as old as SATA, isn't in hours.
+        $horas = if ($at[9] % 16777216) { $at[9] % 16777216 } else { $rc.PowerOnHours }
+        if ($horas -gt 201480) { $horas = $null }
+        $temp = @($rc.Temperature, ($at[194] % 256), ($at[190] % 256) | Where-Object { $_ -ge 1 -and $_ -le 99 })[0]
         $errLeit = $rc.ReadErrorsUncorrected
         $errEscr = $rc.WriteErrorsUncorrected
         $wear = if ($tipo -ne 'HD') { $rc.Wear } else { $null }  # hard disks always report 0
+        # Windows often doesn't know it for SATA. Each maker keeps it in its own attribute, so only in the models checked.
+        $vida = if ($tipo -eq 'SSD' -and -not $wear) {
+            switch -Regex ("$($dd.Model)") {
+                '^Samsung' { $at['n177']; break }
+                '^(Crucial|Micron|MTFD|CT\d.*SSD)' { $at['n202']; break }
+                '^INTEL SSD' { $at['n233']; break }
+                '^KINGSTON +SA400' { if ($dd.FirmwareRevision -like '03070009*') { $at['n231'] } elseif ($null -ne $at[231]) { $at[231] % 256 }; break }
+                '^WDC? |^SanDisk (SDSSD[AH]|SSD PLUS)' { if ($null -ne $at[230]) { [Math]::Max(0, 100 - [int](($at[230] -shr 8) % 256)) } }
+            }
+        }
+        if ($vida -gt 100) { $vida = $null }
+        if ($null -ne $vida) { $wear = 100 - $vida }
         $estado = [string]$d.HealthStatus
         $nomes = @{ 5 = 'setores realocados' }
         if ($hd) { $nomes += @{ 1 = 'erros de leitura'; 3 = 'tempo de partida'; 7 = 'erros de posicionamento'; 10 = 'falhas ao girar'; 187 = 'erros não corrigidos'; 197 = 'setores pendentes'; 198 = 'setores incorrigíveis' } }
@@ -83,6 +98,7 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         if ($abaixo) { $sit = 'Ruim'; $motivos += 'passou do limite do fabricante: ' + $abaixo }
         if ($dd.Status -eq 'Error') { $sit = 'Ruim'; $motivos += 'o Windows informa erro no disco' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
+        if ($vida -eq 0) { $sit = 'Ruim'; $motivos += 'a vida útil do SSD acabou' }
         if ($sit -ne 'Ruim') {
             if ($pend -gt 0) { $sit = 'Atenção'; $motivos += 'há setores que o disco não consegue ler' }
             if ($incorr -gt 0 -or $errLeit -gt 0 -or $errEscr -gt 0) { $sit = 'Atenção'; $motivos += 'houve erros que o disco não conseguiu corrigir' }
