@@ -295,3 +295,18 @@ fn smart_table_ends_after_thirty_entries() {
     block[374] = 5;
     assert_eq!(smart_attrs(&block), [(5, 37), (197, 2)].into());
 }
+
+/// The maker's own limits, which only the drive's yes/no forecast stood for before.
+#[test]
+fn a_value_below_the_makers_limit_is_bad() {
+    let s = include_str!("saude.ps1");
+    assert_eq!((verdict(&[("$abaixo", "")]), verdict(&[("$abaixo", "atributo 184")])), ("", "Ruim"));
+    assert!(s.contains("Get-CimInstance -Namespace root\\wmi MSStorageDriver_FailurePredictThresholds"));
+    let f = s.split_once("function Abaixo($v, $t) {").unwrap().1.split_once("\n}").unwrap().0;
+    // By the attribute's number, not its place in the table; below, not at, the limit; an absent limit is 0, never reached.
+    assert!(f.contains("$lim[[int]$t[$o]] = [int]$t[$o + 1]") && f.contains("$val = [int]$v[$o + 3]"));
+    assert!(f.contains("if ($val -lt [int]$lim[$id]) { $id }"));
+    assert!(f.contains("$id -eq 190 -or $id -eq 194"));
+    // The same block twice has no limits in it.
+    assert!(f.contains("-or \"$v\" -eq \"$t\") { return }"));
+}

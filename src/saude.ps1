@@ -11,6 +11,7 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 # SMART data (SATA/IDE) is keyed by the drive's PNP id; NVMe uses the reliability counters instead.
 $smart = @(Get-CimInstance -Namespace root\wmi MSStorageDriver_FailurePredictData)
 $pred = @(Get-CimInstance -Namespace root\wmi MSStorageDriver_FailurePredictStatus)
+$lims = @(Get-CimInstance -Namespace root\wmi MSStorageDriver_FailurePredictThresholds)
 $pdisks = @{}
 foreach ($p in @(Get-PhysicalDisk)) { $pdisks[[string]$p.DeviceId] = $p }
 
@@ -29,6 +30,18 @@ function SmartAttrs($bytes) {
 }
 # A sector counter: its low 16 bits (some makers pack other data above them). All ones is "not supported".
 function Conta($r) { if ($null -ne $r -and $r % 4294967296 -ne 4294967295) { $r % 65536 } }
+# Attributes whose normalized value (byte 3 of the entry) fell below the maker's limit (byte 1 of the entry with the same number
+# in the other table). A limit of 0 never fails; 190 and 194 are temperatures. Some bridges answer both reads with the same block.
+function Abaixo($v, $t) {
+    if (-not $v -or -not $t -or "$v" -eq "$t") { return }
+    $lim = @{}
+    for ($o = 2; $o + 12 -le 362; $o += 12) { $lim[[int]$t[$o]] = [int]$t[$o + 1] }
+    for ($o = 2; $o + 12 -le 362; $o += 12) {
+        $id = [int]$v[$o]; $val = [int]$v[$o + 3]
+        if ($id -eq 0 -or $id -eq 190 -or $id -eq 194 -or ($id -eq 1 -and $val -eq 0)) { continue }  # SandForce: 1 at 0 is "no errors"
+        if ($val -lt [int]$lim[$id]) { $id }
+    }
+}
 
 $i = 0
 foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
@@ -38,6 +51,7 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $d = $pdisks[[string]$dd.Index]
         $sm = $smart | Where-Object { $pnp -and "$($_.InstanceName)".ToLower().StartsWith($pnp) } | Select-Object -First 1
         $pf = $pred | Where-Object { $pnp -and "$($_.InstanceName)".ToLower().StartsWith($pnp) } | Select-Object -First 1
+        $lm = $lims | Where-Object { $pnp -and "$($_.InstanceName)".ToLower().StartsWith($pnp) } | Select-Object -First 1
         $at = SmartAttrs $sm.VendorSpecific
         $rc = if ($d) { $d | Get-StorageReliabilityCounter } else { $null }
 
@@ -55,6 +69,9 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $errEscr = $rc.WriteErrorsUncorrected
         $wear = if ($tipo -ne 'HD') { $rc.Wear } else { $null }  # hard disks always report 0
         $estado = [string]$d.HealthStatus
+        $nomes = @{ 5 = 'setores realocados' }
+        if ($hd) { $nomes += @{ 1 = 'erros de leitura'; 3 = 'tempo de partida'; 7 = 'erros de posicionamento'; 10 = 'falhas ao girar'; 187 = 'erros não corrigidos'; 197 = 'setores pendentes'; 198 = 'setores incorrigíveis' } }
+        $abaixo = @(Abaixo $sm.VendorSpecific $lm.VendorSpecific | ForEach-Object { if ($nomes[$_]) { $nomes[$_] } else { "atributo $_" } }) -join ', '
 
         $sabe = ($null -ne $realoc) -or ($null -ne $pend) -or ($null -ne $incorr) -or ($null -ne $errLeit) -or ($null -ne $errEscr)
         # Did the disk itself say anything about its health? Zero hours, degrees or wear is what a silent disk reports.
@@ -63,6 +80,7 @@ foreach ($dd in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
         $sit = 'Não informado'
         $motivos = @()
         if ($pf.PredictFailure -or $dd.Status -eq 'Pred Fail') { $sit = 'Ruim'; $motivos += 'o próprio disco prevê falha (SMART)' }
+        if ($abaixo) { $sit = 'Ruim'; $motivos += 'passou do limite do fabricante: ' + $abaixo }
         if ($dd.Status -eq 'Error') { $sit = 'Ruim'; $motivos += 'o Windows informa erro no disco' }
         if ($estado -eq 'Unhealthy') { $sit = 'Ruim'; $motivos += 'o Windows marca o disco como com defeito' }
         if ($sit -ne 'Ruim') {
