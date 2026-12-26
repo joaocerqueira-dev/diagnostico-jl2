@@ -31,13 +31,17 @@ struct Plan {
 /// The ceiling is PCIe 5.0 x4, the fastest connection a drive has.
 const PLAN: Plan = Plan { size: 1 << 30, min: 512 << 20, write_limit: Duration::from_secs(30), round: Duration::from_secs(5), rounds: 3, max_mbps: 15_754.0, read: read_at };
 
-/// SATA III. The analysis knows when a disk is a "HD" or a "SSD" that isn't NVMe.
-const SATA_MBPS: f64 = 600.0;
+/// SATA III, more than any hard disk reaches. Not for a "SSD": the analysis calls so the USB and SAS ones too, some faster.
+const HD_MBPS: f64 = 600.0;
+
+const SUSPENDED: &str = "O computador foi suspenso durante o teste. Repita o teste.";
 
 /// How long the disk has to give back what was asked, after "Parar". Then the test is left behind.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// The same without "Parar": the longest phase is the writing, 30 s.
 const PHASE_LIMIT: Duration = Duration::from_secs(45);
+/// A clock that ticks twice a second and jumps this much: the computer slept.
+const SLEPT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq)]
 enum End {
@@ -307,7 +311,7 @@ fn rows<'a>(report: &'a [Section], unit: &str, row: &str) -> Vec<&'a str> {
 
 /// The fastest this drive can be. Several disks together may pass the limit of one.
 fn ceiling(report: &[Section], unit: &str) -> f64 {
-    if matches!(rows(report, unit, "Tipo")[..], ["HD" | "SSD"]) { SATA_MBPS } else { PLAN.max_mbps }
+    if matches!(rows(report, unit, "Tipo")[..], ["HD"]) { HD_MBPS } else { PLAN.max_mbps }
 }
 
 /// The worst verdict the analysis gave to those disks.
@@ -316,12 +320,42 @@ fn verdict<'a>(report: &'a [Section], unit: &str) -> Option<&'a str> {
     ["Ruim", "Atenção"].into_iter().find(|v| all.contains(v)).or(all.first().copied())
 }
 
+/// Notices that the computer slept. In its own thread, because the screen also stops while a "Salvar como" window is open.
+struct Clock {
+    tick: Instant,
+    slept: bool,
+}
+
+impl Clock {
+    fn start() -> Arc<Mutex<Clock>> {
+        let clock = Arc::new(Mutex::new(Clock { tick: Instant::now(), slept: false }));
+        let weak = Arc::downgrade(&clock);
+        std::thread::spawn(move || {
+            while let Some(clock) = weak.upgrade() {
+                lk(&clock).slept();
+                drop(clock);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        clock
+    }
+
+    fn slept(&mut self) -> bool {
+        self.slept |= self.tick.elapsed() >= SLEPT;
+        self.tick = Instant::now();
+        self.slept
+    }
+}
+
+type Run = fn(&Path, f64, &AtomicBool, &dyn Fn(String)) -> Result<Speeds, End>;
+
 struct Job {
     unit: String,
     /// What it is doing and since when.
     phase: Arc<Mutex<(String, Instant)>>,
     stop: Arc<AtomicBool>,
     stopped: Option<Instant>,
+    clock: Arc<Mutex<Clock>>,
     rx: Receiver<Result<Speeds, End>>,
 }
 
@@ -349,16 +383,23 @@ impl Velocidade {
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.stuck.take_if(|rx| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         let Some(job) = &self.job else { return };
+        let slept = lk(&job.clock).slept();
         let end = match job.rx.try_recv() {
+            Ok(Err(End::Canceled)) => Err(End::Canceled),
+            Ok(_) if slept => Err(End::Failed(SUSPENDED.into())),
             Ok(end) => end,
             Err(TryRecvError::Empty) => {
-                if job.stopped.is_none_or(|t| t.elapsed() < STOP_LIMIT) && lk(&job.phase).1.elapsed() < PHASE_LIMIT {
+                if !slept && job.stopped.is_none_or(|t| t.elapsed() < STOP_LIMIT) && lk(&job.phase).1.elapsed() < PHASE_LIMIT {
                     ctx.request_repaint_after(Duration::from_millis(500));
                     return;
                 }
                 // The other tabs, the backup above all, can't wait for a disk that may never answer.
                 job.stop.store(true, Relaxed);
-                let why = "O disco parou de responder durante o teste. Pode ser defeito: faça backup agora.";
+                let why = match job.stopped {
+                    _ if slept => SUSPENDED,
+                    Some(_) => "O disco ainda não respondeu ao “Parar”. As outras abas já estão liberadas.",
+                    None => "O disco parou de responder durante o teste. Pode ser defeito: faça backup agora.",
+                };
                 self.last = Some((job.unit.clone(), Err(End::Failed(why.into()))));
                 self.stuck = self.job.take().map(|job| job.rx);
                 return;
@@ -378,13 +419,13 @@ impl Velocidade {
         healthy && !self.blocked && !self.running() && self.stuck.is_none() && self.units.as_ref().is_some_and(|u| self.unit < u.len())
     }
 
-    fn start(&mut self, ctx: &egui::Context, report: &[Section]) {
+    fn start(&mut self, ctx: &egui::Context, report: &[Section], run: Run) {
         let Some(root) = self.units.as_ref().and_then(|u| u.get(self.unit)).cloned() else { return };
         let (tx, rx) = channel();
         let (phase, stop) = (Arc::new(Mutex::new(("Preparando...".to_string(), Instant::now()))), Arc::new(AtomicBool::new(false)));
         let unit = name(&root);
         let max_mbps = ceiling(report, &unit);
-        self.job = Some(Job { unit, phase: phase.clone(), stop: stop.clone(), stopped: None, rx });
+        self.job = Some(Job { unit, phase: phase.clone(), stop: stop.clone(), stopped: None, clock: Clock::start(), rx });
         self.last = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -459,7 +500,7 @@ impl Velocidade {
             }
             ui.add_space(8.0);
             if ui.add_enabled(self.can_start(verdict), tema::secondary("play", "Testar velocidade")).clicked() {
-                self.start(ui.ctx(), report);
+                self.start(ui.ctx(), report, run);
             }
             if self.stuck.is_some() {
                 ui.label("O teste anterior ainda espera o disco. Um novo só começa quando ele responder.");
@@ -592,7 +633,7 @@ impl Velocidade {
     /// A test in progress that never touches a disk; dropping the sender ends it.
     pub fn fake_job(&mut self) -> impl FnOnce() + use<> {
         let (tx, rx) = channel();
-        self.job = Some(Job { unit: "C:".into(), phase: Arc::new(Mutex::new((String::new(), Instant::now()))), stop: Default::default(), stopped: None, rx });
+        self.job = Some(Job { unit: "C:".into(), phase: Arc::new(Mutex::new((String::new(), Instant::now()))), stop: Default::default(), stopped: None, clock: Clock::start(), rx });
         move || drop(tx.send(Err(End::Canceled)))
     }
 }
@@ -688,10 +729,12 @@ fn the_ceiling_depends_on_the_disk() {
         s.i.push(kv("Tipo", tipo));
         s
     };
-    let report = [typed("C:", "SSD NVMe"), typed("D:", "HD"), typed("E: S:", "SSD"), typed("F:", ""), typed("S:", "SSD"), disk("G:", "Boa")];
-    assert_eq!(["C:", "D:", "E:", "F:", "G:", "S:", "X:"].map(|u| ceiling(&report, u)), [15_754.0, 600.0, 600.0, 15_754.0, 15_754.0, 15_754.0, 15_754.0]);
-    let sata = Plan { max_mbps: SATA_MBPS, ..PLAN };
-    assert!(possible(rate(560, 1_000_000, 1.0), &sata).is_ok() && possible(rate(2000, 1_000_000, 1.0), &sata).is_err());
+    let report = [typed("C:", "SSD NVMe"), typed("D:", "HD"), typed("E:", "SSD"), typed("F:", ""), typed("S:", "HD"), typed("S:", "HD"), disk("G:", "Boa")];
+    assert_eq!(["C:", "D:", "E:", "F:", "G:", "S:", "X:"].map(|u| ceiling(&report, u)), [15_754.0, 600.0, 15_754.0, 15_754.0, 15_754.0, 15_754.0, 15_754.0]);
+    let hd = Plan { max_mbps: HD_MBPS, ..PLAN };
+    assert!(possible(rate(280, 1_000_000, 1.0), &hd).is_ok() && possible(rate(2000, 1_000_000, 1.0), &hd).is_err());
+    // An external SSD (USB 3.2) at 1,000 MB/s was "Medição inválida".
+    assert!(possible(rate(1000, 1_000_000, 1.0), &Plan { max_mbps: ceiling(&report, "E:"), ..PLAN }).is_ok());
 }
 
 /// Regression: a read that Windows never gives back held the other tabs, the backup too, until the program closed.
@@ -713,11 +756,13 @@ fn a_disk_that_stops_answering_frees_the_program() {
         since(&mut v, 0);
         assert!(!v.running() && stop.load(Relaxed) && !v.can_start(Some("Boa")));
         let texts = super::usb::screen_texts(|ui| v.ui(ui, &[]));
-        assert!(texts.contains("parou de responder") && texts.contains("faça backup agora") && texts.contains("ainda espera o disco"), "{texts}");
+        // After "Parar" the disk may only be waking up: no word about a defect.
+        assert_eq!((texts.contains("faça backup agora"), texts.contains("abas já estão liberadas")), (!by_hand, by_hand), "{texts}");
+        assert!(texts.contains("ainda espera o disco"), "{texts}");
         // The disk answered after all: another test may start, and the old one says nothing.
         end();
         v.poll(&ctx);
-        assert!(v.can_start(Some("Boa")) && matches!(&v.last, Some((_, Err(End::Failed(why)))) if why.contains("parou de responder")));
+        assert!(v.can_start(Some("Boa")) && matches!(&v.last, Some((_, Err(End::Failed(why)))) if why.contains("respond")));
     }
 }
 
@@ -728,4 +773,82 @@ fn a_dead_test_ends() {
     drop(v.fake_job());
     v.poll(&egui::Context::default());
     assert!(!v.running() && v.can_start(None) && matches!(v.last, Some((_, Err(End::Failed(_))))));
+}
+
+/// Regression: a computer that slept in the middle of the test came back saying that the disk had stopped answering.
+#[test]
+fn a_computer_that_slept_says_nothing_about_the_disk() {
+    let ctx = egui::Context::default();
+    let speeds = || Speeds { written: 1 << 30, write: rate(1, 1, 1.0), seq8: rate(1, 1, 1.0), seq1: rate(1, 1, 1.0), rnd4k: rate(1, 1, 1.0) };
+    // The test was still going, or had just ended with a number that counts the time asleep.
+    for ended in [false, true] {
+        for slept in [false, true] {
+            let mut v = Velocidade::fake(&["C:\\"]);
+            let (tx, rx) = channel();
+            let _end = v.fake_job();
+            let job = v.job.as_mut().unwrap();
+            job.rx = rx;
+            if ended {
+                tx.send(Ok(speeds())).unwrap();
+            }
+            if slept {
+                lk(&job.clock).tick = Instant::now() - SLEPT;
+                lk(&job.phase).1 = Instant::now() - PHASE_LIMIT;
+            }
+            v.poll(&ctx);
+            assert_eq!(v.running(), !ended && !slept);
+            match v.last {
+                None => assert!(!ended && !slept),
+                Some((_, Ok(_))) => assert!(ended && !slept),
+                Some((_, Err(e))) => assert!(slept && e == End::Failed(SUSPENDED.into())),
+            }
+        }
+    }
+    // The clock goes on by itself while the screen is stopped, and remembers.
+    let clock = Clock::start();
+    lk(&clock).tick = Instant::now() - SLEPT;
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(lk(&clock).slept && lk(&clock).tick.elapsed() < SLEPT);
+}
+
+/// Each new phase starts its time again (a whole test takes more than the limit of one), and the ceiling is the disk's.
+#[test]
+fn start_follows_the_phases_and_the_ceiling() {
+    fn fake(_: &Path, max_mbps: f64, stop: &AtomicBool, say: &dyn Fn(String)) -> Result<Speeds, End> {
+        while !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        say("nova fase".into());
+        Err(End::Failed(max_mbps.to_string()))
+    }
+    let ctx = egui::Context::default();
+    let mut hd = disk("C:", "Boa");
+    hd.i.push(kv("Tipo", "HD"));
+    let mut v = Velocidade::fake(&["C:\\"]);
+    v.start(&ctx, &[hd], fake);
+    let (phase, stop) = v.job.as_ref().map(|j| (j.phase.clone(), j.stop.clone())).unwrap();
+    lk(&phase).1 = Instant::now() - PHASE_LIMIT;
+    stop.store(true, Relaxed);
+    let t0 = Instant::now();
+    while lk(&phase).0 != "nova fase" {
+        assert!(t0.elapsed().as_secs() < 10);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(lk(&phase).1.elapsed() < PHASE_LIMIT);
+    while v.running() {
+        v.poll(&ctx);
+    }
+    assert!(matches!(v.last, Some((_, Err(End::Failed(max)))) if max == "600"));
+}
+
+/// The button gives the order and starts counting the time to give up.
+#[test]
+fn stopping_counts_the_time() {
+    let mut w = super::Window::new(1);
+    w.app.saude.speed = Velocidade::fake(&["C:\\"]);
+    let _end = w.app.saude.speed.fake_job();
+    w.click("Parar");
+    let job = w.app.saude.speed.job.as_ref().unwrap();
+    assert!(job.stop.load(Relaxed) && job.stopped.is_some_and(|t| t.elapsed() < STOP_LIMIT));
+    assert!(w.texts().contains("aguardando o disco responder"));
 }
