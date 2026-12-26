@@ -399,3 +399,37 @@ fn the_script_fits_in_the_command_line() {
     let line = "\"powershell\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ".len() + super::b64(&utf16).len();
     assert!(line < 32_767, "{line}");
 }
+
+/// Whoever sees a bad counter must be told to back up, right after the reasons that come from counters.
+#[test]
+fn bad_counters_ask_for_a_backup() {
+    let s = include_str!("saude.ps1");
+    let (counters, others) = s.split_once("            if ($motivos.Count) { $motivos += 'faça backup agora' }\n").unwrap();
+    let block = counters.rsplit_once("if ($sit -ne 'Ruim') {").unwrap().1;
+    for sign in ["$pend -gt 0", "$incorr -gt 0", "$errLeit -gt 0", "$errEscr -gt 0", "$erros -gt 0", "$realoc -gt 0", "$falta -eq 0"] {
+        assert!(block.contains(sign), "{sign}");
+    }
+    // And when it's "Ruim", always.
+    assert!(others.contains("\n        } else { $motivos += 'faça backup agora' }\n"));
+}
+
+/// Each table comes from its own class and goes in its own place: swapped, the limits would be read as values.
+#[test]
+fn values_and_limits_are_not_swapped() {
+    let s = include_str!("saude.ps1");
+    for (list, class, one) in [("$smart", "FailurePredictData", "$sm"), ("$pred", "FailurePredictStatus", "$pf"), ("$lims", "FailurePredictThresholds", "$lm")] {
+        assert!(s.contains(&format!("{list} = @(Get-CimInstance -Namespace root\\wmi MSStorageDriver_{class})\n")), "{class}");
+        assert!(s.contains(&format!(" {one} = {list} | Where-Object {{ $pnp -and ")), "{one}");
+    }
+    assert!(s.contains("function Abaixo($v, $t) {") && s.contains("@(Abaixo $sm.VendorSpecific $lm.VendorSpecific | "));
+}
+
+/// `$vida` is what is left and `$wear` what is used; and an attribute that isn't there is no life at zero.
+#[test]
+fn life_left_is_not_taken_for_wear() {
+    let s = include_str!("saude.ps1");
+    assert!(s.contains("if ($null -ne $vida) { $wear = 100 - $vida }"));
+    assert!(s.contains("{ '{0}%' -f (100 - $wear) }"));
+    assert!(s.contains("elseif ($null -ne $at[231]) { $at[231] % 256 }"));
+    assert!(s.contains("if ($null -ne $at[230]) { [Math]::Max(0, 100 - "));
+}
