@@ -36,10 +36,11 @@ if (Test-Path $dll) {
     }
 }
 
-# One line for each temperature sensor of the processor. teste.rs chooses among them, by name.
-function Show($name, $value) {
+# One line for each temperature (t) and power (p) sensor of the processor. teste.rs chooses among them, by name.
+function Show($type, $name, $value) {
+    $mark = if ([string]$type -eq 'Temperature') { 't' } elseif ([string]$type -eq 'Power') { 'p' } else { return }
     $v = if ($null -eq $value) { '' } else { ([double]$value).ToString('0.0', $inv) }
-    [Console]::Out.WriteLine("t|$name|$v")
+    [Console]::Out.WriteLine("$mark|$name|$v")
 }
 
 $zones = $false
@@ -49,16 +50,15 @@ do {
         foreach ($h in $lhm.Hardware) {
             $h.Update()
             foreach ($s in $h.Sensors) {
-                if ([string]$s.SensorType -ne 'Temperature') { continue }
-                Show $s.Name $s.Value
-                if ($s.Value -gt 0) { $read = $true }
+                Show $s.SensorType $s.Name $s.Value
+                if ([string]$s.SensorType -eq 'Temperature' -and $s.Value -gt 0) { $read = $true }
             }
         }
     }
     # Source 2: LibreHardwareMonitor / OpenHardwareMonitor running as an app (they publish WMI).
     if (-not $read) {
         foreach ($ns in 'root/LibreHardwareMonitor', 'root/OpenHardwareMonitor') {
-            Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Identifier -match 'cpu' } | ForEach-Object { Show $_.Name $_.Value }
+            Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.Identifier -match 'cpu' } | ForEach-Object { Show $_.SensorType $_.Name $_.Value }
         }
     }
     [Console]::Out.WriteLine('.')

@@ -40,6 +40,8 @@ struct Shared {
     stress_end: usize,
     note: String,
     source: String,
+    /// The processor's sensors, for the card.
+    rows: Vec<Track>,
     /// Why there is no temperature now; empty if there is.
     why: String,
     diagnosis: String,
@@ -78,6 +80,92 @@ fn work(stop: &AtomicBool, ops: &AtomicU64) {
     }
 }
 
+/// "CPU Core #3", "P-Core #1"..., and not "CPU Core #3 Distance to TjMax".
+#[cfg(any(windows, test))]
+fn is_core(name: &str) -> bool {
+    name == "CPU Core" || ["CPU Core #", "P-Core #", "E-Core #"].iter().any(|p| name.strip_prefix(p).is_some_and(|i| i.parse::<u16>().is_ok()))
+}
+
+/// One reading of what the card follows: (row, sensor, unit, value).
+type Measure = (&'static str, String, &'static str, f32);
+
+/// What the round says besides the temperature: hottest core, power and how far from the limit (0 is at the limit).
+#[cfg(any(windows, test))]
+fn measures(r: &Reader) -> Vec<Measure> {
+    let top = |list: &[(String, Option<f32>)], wanted: &dyn Fn(&str) -> bool| list.iter().filter(|(n, _)| wanted(n)).filter_map(|(n, v)| Some((n.clone(), v.filter(|v| *v > 0.0 && *v < 1000.0)?))).reduce(|a, b| if b.1 > a.1 { b } else { a });
+    let mut m = vec![];
+    if let Some((name, t)) = top(&r.sensors, &is_core) {
+        m.push(("Núcleo mais quente", name, "°C", t));
+    }
+    if let Some((name, w)) = top(&r.power, &|n| n == "CPU Package" || n == "Package") {
+        m.push(("Potência", name, "W", w));
+    }
+    if let Some(d) = r.sensors.iter().filter(|(n, _)| n.ends_with(" Distance to TjMax")).filter_map(|(_, d)| d.filter(|d| *d >= 0.0)).reduce(f32::min) {
+        m.push((MARGIN, String::new(), "°C", d));
+    }
+    m
+}
+
+const MARGIN: &str = "Margem até o limite";
+
+/// A row of the card: now (if it still answers), minimum and maximum.
+#[derive(Clone, PartialEq, Debug)]
+struct Track {
+    what: &'static str,
+    /// The sensor that gave the maximum.
+    sensor: String,
+    unit: &'static str,
+    now: Option<f32>,
+    min: f32,
+    max: f32,
+}
+
+/// Adds this second's readings to the rows.
+fn track(rows: &mut Vec<Track>, measures: Vec<Measure>) {
+    rows.iter_mut().for_each(|r| r.now = None);
+    for (what, sensor, unit, v) in measures {
+        match rows.iter_mut().find(|r| r.what == what) {
+            Some(r) => {
+                r.now = Some(v);
+                r.min = r.min.min(v);
+                if v > r.max {
+                    (r.max, r.sensor) = (v, sensor);
+                }
+            }
+            None => rows.push(Track { what, sensor, unit, now: Some(v), min: v, max: v }),
+        }
+    }
+}
+
+#[test]
+fn card_follows_now_minimum_and_maximum() {
+    let mut rows = vec![];
+    let round = |rows: &mut Vec<Track>, out: &str| track(rows, measures(&reader(&format!("{out}.\r\n"))));
+    round(&mut rows, "t|CPU Core #1|40.0\r\nt|CPU Core #2|38.0\r\nt|CPU Core #1 Distance to TjMax|60.0\r\nt|CPU Core #2 Distance to TjMax|62.0\r\np|CPU Package|9.6\r\np|CPU Cores|7.0\r\n");
+    round(&mut rows, "t|CPU Core #1|80.0\r\nt|CPU Core #2|100.0\r\nt|CPU Core #1 Distance to TjMax|20.0\r\nt|CPU Core #2 Distance to TjMax|0.0\r\np|CPU Package|64.6\r\n");
+    round(&mut rows, "t|CPU Core #1|50.0\r\nt|CPU Core #2|\r\nt|CPU Core #1 Distance to TjMax|50.0\r\nt|CPU Core #2 Distance to TjMax|\r\np|CPU Package|\r\n");
+    let row = |what, sensor: &str, unit, now, min, max| Track { what, sensor: sensor.into(), unit, now, min, max };
+    let intel = [row("Núcleo mais quente", "CPU Core #2", "°C", Some(50.0), 40.0, 100.0), row("Potência", "CPU Package", "W", None, 9.6, 64.6), row(MARGIN, "", "°C", Some(50.0), 0.0, 60.0)];
+    assert_eq!(rows, intel);
+    // AMD has no temperature for each core; "Package" is a temperature in some of them, and is not the power.
+    let mut amd = vec![];
+    round(&mut amd, "t|Core (Tctl/Tdie)|50.0\r\nt|Package|52.0\r\np|Package|88.0\r\np|Core #1 (SMU)|9.0\r\n");
+    assert_eq!(amd, [row("Potência", "Package", "W", Some(88.0), 88.0, 88.0)]);
+    // No driver: nothing to show.
+    let mut none = vec![];
+    round(&mut none, "t|Core (Tctl/Tdie)|0.0\r\np|Package|0.0\r\n");
+    assert_eq!(none, []);
+
+    let s = Shared { rows, ..after_stress(false) };
+    let margin = results(&s).into_iter().find(|i| i.k == "Menor margem até o limite").map(|i| i.v);
+    assert_eq!(margin.as_deref(), Some("0 °C (chegou ao limite do processador)"));
+    let texts = screen(s);
+    let after = |label: &str| texts.lines().skip_while(|l| *l != label).skip(1).take(3).collect::<Vec<_>>();
+    assert_eq!(after("Núcleo mais quente (CPU Core #2)"), ["50 °C", "40 °C", "100 °C"], "{texts}");
+    assert_eq!(after("Potência"), ["—", "10 W", "65 W"], "{texts}");
+    assert_eq!(after(MARGIN), ["50 °C", "0 °C", "60 °C"], "{texts}");
+}
+
 /// How hot the processor is and which sensor says so, among the ones LibreHardwareMonitor lists (exact names, v0.9.6).
 /// Never the biggest of them all: "CPU Core #1 Distance to TjMax" goes up when the processor cools down, and
 /// "Core (Tctl)" is up to 27 °C above the real one in some Ryzens.
@@ -87,7 +175,7 @@ fn cpu_temp(sensors: &[(String, Option<f32>)]) -> Option<(f32, &str)> {
     let hottest = |wanted: &dyn Fn(&str) -> bool| {
         sensors.iter().filter(|(n, _)| wanted(n)).filter_map(|(n, t)| Some((t.filter(|t| *t > 0.0 && *t < 150.0)?, n.as_str()))).reduce(|a, b| if b.0 > a.0 { b } else { a })
     };
-    let core = hottest(&|n| n == "CPU Core" || ["CPU Core #", "P-Core #", "E-Core #"].iter().any(|p| n.strip_prefix(p).is_some_and(|i| i.parse::<u16>().is_ok())));
+    let core = hottest(&is_core);
     hottest(&|n| n == "CPU Package")
         // "Core Max" keeps its last value when the cores stop answering.
         .or_else(|| core.and_then(|_| hottest(&|n| n == "Core Max")))
@@ -137,6 +225,8 @@ struct Reader {
     now: Option<(Instant, f32, String)>,
     /// Every sensor in the last round.
     sensors: Vec<(String, Option<f32>)>,
+    /// Same, for the power in W.
+    power: Vec<(String, Option<f32>)>,
     /// How many times it went through the sensors.
     rounds: u32,
     ended: bool,
@@ -222,11 +312,11 @@ type Latest = Arc<Mutex<Reader>>;
 
 /// Keeps `latest` up to date with what the reader script prints, until it ends. First "pawnio|" and, if there is a
 /// library, "lib|" or "liberro|"; then the rounds. A round is a "t|name|°C" line for each
-/// sensor of the processor (no number: no reading) and a "." at the end.
+/// sensor of the processor (no number: no reading), "p|name|W" for the power, and a "." at the end.
 #[cfg(any(windows, test))]
 fn follow_readings(out: impl std::io::Read, latest: &Latest) {
     use std::io::BufRead;
-    let mut round = vec![];
+    let (mut round, mut power) = (vec![], vec![]);
     for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
         let line = line.trim();
         if line == "." {
@@ -234,6 +324,7 @@ fn follow_readings(out: impl std::io::Read, latest: &Latest) {
             l.now = cpu_temp(&round).map(|(t, name)| (Instant::now(), t, format!("sensor do processador ({name})")));
             l.rounds += 1;
             l.sensors = std::mem::take(&mut round);
+            l.power = std::mem::take(&mut power);
         } else if let Some(v) = line.strip_prefix("lib|") {
             latest.lock().unwrap().lib = Some(Ok(v.into()));
         } else if let Some(e) = line.strip_prefix("liberro|") {
@@ -244,6 +335,8 @@ fn follow_readings(out: impl std::io::Read, latest: &Latest) {
             latest.lock().unwrap().zones.extend(t.parse().ok().map(|t: f32| (name.to_string(), t / 10.0 - 273.15)));
         } else if let Some((name, t)) = line.strip_prefix("t|").and_then(|l| l.rsplit_once('|')) {
             round.push((name.to_string(), t.parse().ok()));
+        } else if let Some((name, w)) = line.strip_prefix("p|").and_then(|l| l.rsplit_once('|')) {
+            power.push((name.to_string(), w.parse().ok()));
         }
     }
     let mut l = latest.lock().unwrap();
@@ -421,6 +514,10 @@ impl Thermo {
         let error = if blind { driver_error() } else { None };
         (if blind { why(&r, || error) } else { String::new() }, diagnosis(&r, computer, blind, error))
     }
+    #[cfg(windows)]
+    fn measures(&self) -> Vec<Measure> {
+        measures(&self.latest.lock().unwrap())
+    }
     /// Opens a new reader, as the next test will, and tries to read the processor.
     #[cfg(windows)]
     fn check() -> Result<(f32, String), String> {
@@ -436,6 +533,10 @@ impl Thermo {
     #[cfg(not(windows))]
     fn ready(&self) -> bool {
         true
+    }
+    #[cfg(not(windows))]
+    fn measures(&self) -> Vec<Measure> {
+        vec![]
     }
     #[cfg(not(windows))]
     fn report(&self, _computer: &str, _blind: bool) -> (String, String) {
@@ -508,7 +609,13 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         let model = sys.as_ref().and_then(|s| Some(s.cpus().first()?.brand().trim().to_string())).unwrap_or_default();
         let build = sysinfo::System::kernel_version().unwrap_or_default();
         let (why, diagnosis) = thermo.report(&format!("Processador: {model}\nWindows: build {build}"), temp.is_none());
+        let mut now = vec![];
+        if let Some(t) = temp {
+            now.push(("Temperatura", String::new(), "°C", t));
+            now.extend(thermo.measures());
+        }
         let mut s = sh.lock().unwrap();
+        track(&mut s.rows, now);
         s.samples.push(Sample { t: t0.elapsed().as_secs_f32(), temp, cpu });
         (s.why, s.diagnosis) = (why, diagnosis);
         drop(s);
@@ -663,6 +770,9 @@ fn results(s: &Shared) -> Vec<Item> {
     if let Some(t) = max_temp(s) {
         i.push(kv("Temperatura máxima", format!("{t:.0} °C")));
         i.push(kv("Fonte da temperatura", &s.source));
+        if let Some(m) = s.rows.iter().find(|r| r.what == MARGIN) {
+            i.push(kv("Menor margem até o limite", format!("{:.0} °C{}", m.min, if m.min < 0.5 { " (chegou ao limite do processador)" } else { "" })));
+        }
         if let Some(v) = verdict(s) {
             i.push(kv("Situação", v));
         }
@@ -849,6 +959,27 @@ impl Teste {
                 }
             });
             ui.add_space(14.0);
+            if !sh.rows.is_empty() {
+                tema::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("Sensores do processador").size(16.0).family(tema::bold()));
+                    ui.add_space(8.0);
+                    egui::Grid::new("sensores").num_columns(4).spacing([32.0, 8.0]).show(ui, |ui| {
+                        for head in ["", "Atual", "Mínimo", "Máximo"] {
+                            ui.label(egui::RichText::new(head).color(tema::c().muted));
+                        }
+                        ui.end_row();
+                        for r in &sh.rows {
+                            ui.label(if r.unit == "°C" && !r.sensor.is_empty() { format!("{} ({})", r.what, r.sensor) } else { r.what.into() });
+                            for v in [r.now, Some(r.min), Some(r.max)] {
+                                ui.label(v.map_or("—".into(), |v| format!("{v:.0} {}", r.unit)));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(14.0);
+            }
             if sh.finished {
                 ui.add_space(8.0);
                 card(ui, &Section { t: "Resultado".into(), i: results(&sh) }, 2000);
