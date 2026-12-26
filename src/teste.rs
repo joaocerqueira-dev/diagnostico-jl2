@@ -673,7 +673,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         })
         .collect();
     let start = Instant::now();
-    let mut last = 0;
+    let mut speed = Speed { ops: 0, at: start };
     let mut note = String::new();
     let mut canceled = false;
     while start.elapsed() < Duration::from_secs(minutes * 60) {
@@ -683,9 +683,7 @@ fn run(minutes: u64, stop: Arc<AtomicBool>, sh: Arc<Mutex<Shared>>, ctx: egui::C
         }
         set(&|s| s.phase = format!("Estressando todos os {threads} núcleos..."));
         let temp = sample(&sh);
-        let now = ops.load(Relaxed);
-        let rate = (now - last) as f64;
-        last = now;
+        let rate = speed.next(ops.load(Relaxed), Instant::now());
         set(&|s| s.rates.push(rate));
         if temp.is_some_and(|t| t >= LIMIT_C) {
             note = format!("Teste interrompido por segurança: a temperatura passou de {LIMIT_C:.0} °C.");
@@ -726,22 +724,96 @@ fn verdict_temp(t: f32) -> &'static str {
     }
 }
 
-/// Throttling: compares the first and last 20% of the per-second rates.
+/// The middle value: a few seconds taken by other programs don't change it.
+fn median(rates: &[f64]) -> f64 {
+    let mut r = rates.to_vec();
+    r.sort_by(f64::total_cmp);
+    if r.len() % 2 == 1 { r[r.len() / 2] } else { (r[r.len() / 2 - 1] + r[r.len() / 2]) / 2.0 }
+}
+
+/// How much the speed fell, in %: seconds 2 to 11 against the last 10, whatever the duration.
+/// ponytail: a turbo that lasts less than ~10 s ends inside the first window and isn't seen.
 fn throttle_pct(rates: &[f64]) -> Option<f64> {
-    let n = rates.len() / 5;
-    if n < 2 {
+    if rates.len() < 30 {
         return None;
     }
-    let avg = |r: &[f64]| r.iter().sum::<f64>() / r.len() as f64;
-    let (a, b) = (avg(&rates[1..n + 1]), avg(&rates[rates.len() - n..]));
+    let (a, b) = (median(&rates[1..11]), median(&rates[rates.len() - 10..]));
     (a > 0.0).then(|| (1.0 - b / a) * 100.0)
 }
 
+/// What a drop in speed says. Losing the turbo after some seconds is how a healthy processor works, so heat is only
+/// named when the processor's own temperature supports it.
+fn stability(s: &Shared) -> Option<String> {
+    let p = throttle_pct(&s.rates)?;
+    if p <= 10.0 {
+        return Some("Boa - desempenho estável".into());
+    }
+    let at_limit = s.rows.iter().any(|r| r.what == MARGIN && r.min < 0.5);
+    Some(match max_temp(s) {
+        Some(t) if at_limit || t >= 95.0 => format!("Atenção - caiu {p:.0}% durante o teste, compatível com superaquecimento (máxima de {t:.0} °C)"),
+        Some(t) if t < 85.0 && !unseen_stress(s) => format!("Caiu {p:.0}% durante o teste. Não parece calor (máxima de {t:.0} °C). Pode ser o limite de potência do processador, que é normal."),
+        _ => format!("Caiu {p:.0}% durante o teste. Causa não identificada."),
+    })
+}
+
+/// Regression: any drop was "provável superaquecimento", even in a cold processor or without a temperature.
 #[test]
-fn throttle_detects_drop() {
-    let r: Vec<f64> = (0..20).map(|i| if i < 10 { 100.0 } else { 70.0 }).collect();
-    assert!((throttle_pct(&r).unwrap() - 30.0).abs() < 0.01);
-    assert_eq!(throttle_pct(&[1.0; 5]), None);
+fn heat_is_only_blamed_with_proof() {
+    let said = |max: Option<f32>, end: f64, unseen: bool, margin: Option<f32>| {
+        let mut s = after_stress(false);
+        s.rates = (0..60).map(|i| if i < 28 { 100.0 } else { end }).collect();
+        s.samples.iter_mut().for_each(|x| x.temp = max);
+        if unseen {
+            s.samples[20..41].iter_mut().for_each(|x| x.temp = None);
+        }
+        s.rows = margin.map(|m| Track { what: MARGIN, sensor: String::new(), unit: "°C", now: None, min: m, max: 60.0 }).into_iter().collect();
+        results(&s).into_iter().find(|i| i.k == "Estabilidade do desempenho").unwrap().v
+    };
+    assert_eq!(said(Some(97.0), 95.0, false, None), "Boa - desempenho estável");
+    assert_eq!(said(Some(97.0), 80.0, false, None), "Atenção - caiu 20% durante o teste, compatível com superaquecimento (máxima de 97 °C)");
+    // A processor with a lower limit, and it got there.
+    assert!(said(Some(84.0), 80.0, false, Some(0.0)).contains("compatível com superaquecimento"));
+    let cold = said(Some(70.0), 80.0, false, Some(30.0));
+    assert!(cold.starts_with("Caiu 20%") && cold.contains("Não parece calor (máxima de 70 °C)"), "{cold}");
+    for unknown in [said(Some(90.0), 80.0, false, None), said(None, 80.0, false, None), said(Some(70.0), 80.0, true, None)] {
+        assert_eq!(unknown, "Caiu 20% durante o teste. Causa não identificada.");
+    }
+}
+
+/// Speed since the last call, by the time that really passed: a "second" of the test takes a little more.
+struct Speed {
+    ops: u64,
+    at: Instant,
+}
+
+impl Speed {
+    fn next(&mut self, ops: u64, now: Instant) -> f64 {
+        let rate = (ops - self.ops) as f64 / (now - self.at).as_secs_f64().max(1e-3);
+        *self = Speed { ops, at: now };
+        rate
+    }
+}
+
+#[test]
+fn speed_uses_the_real_time() {
+    let t0 = Instant::now();
+    let mut s = Speed { ops: 0, at: t0 };
+    assert_eq!(s.next(100, t0 + Duration::from_millis(1000)), 100.0);
+    assert_eq!(s.next(250, t0 + Duration::from_millis(2500)), 100.0);
+}
+
+/// Regression: the same drop of 20%, 28 s into the test, was 20%, 16% or 5% depending on the chosen duration.
+#[test]
+fn the_drop_doesnt_depend_on_the_duration() {
+    for minutes in [1, 3, 10] {
+        let mut r: Vec<f64> = (0..minutes * 60).map(|i| if i < 28 { 100.0 } else { 80.0 }).collect();
+        // Other programs took a few seconds, and the first one is still speeding up.
+        for i in [0, 3, 4, r.len() - 2] {
+            r[i] = 40.0;
+        }
+        assert!((throttle_pct(&r).unwrap() - 20.0).abs() < 0.01, "{minutes} min: {:?}", throttle_pct(&r));
+    }
+    assert_eq!(throttle_pct(&[1.0; 29]), None);
 }
 
 /// The score tile: value and detail.
@@ -777,11 +849,8 @@ fn results(s: &Shared) -> Vec<Item> {
             i.push(kv("Situação", v));
         }
     }
-    if let Some(p) = throttle_pct(&s.rates).filter(|_| !s.canceled) {
-        i.push(kv(
-            "Queda de desempenho por calor",
-            if p > 10.0 { format!("Atenção - caiu {p:.0}% durante o teste (provável superaquecimento)") } else { "Boa - desempenho estável".into() },
-        ));
+    if let Some(v) = stability(s).filter(|_| !s.canceled) {
+        i.push(kv("Estabilidade do desempenho", v));
     }
     let mut notes = vec![];
     if s.canceled {
@@ -872,7 +941,7 @@ impl Teste {
                     ui.label(egui::RichText::new("Escolha a duração e clique em “Iniciar teste”. O computador vai ficar mais lento durante o teste.").color(tema::c().muted));
                     ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        for chip in ["Pontuação de 1 núcleo", "Pontuação de todos os núcleos", "Temperatura máxima", "Queda por calor", "Parada automática a 100 °C"] {
+                        for chip in ["Pontuação de 1 núcleo", "Pontuação de todos os núcleos", "Temperatura máxima", "Estabilidade do desempenho", "Parada automática a 100 °C"] {
                             tema::chip(ui, chip);
                         }
                     });
@@ -1139,7 +1208,7 @@ fn after_stress(canceled: bool) -> Shared {
 #[test]
 fn only_a_finished_test_has_score_and_verdict() {
     let keys = |s: &Shared| results(s).into_iter().map(|i| i.k).collect::<Vec<_>>();
-    let measured = ["Pontuação 1 núcleo", "Pontuação todos os núcleos", "Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Situação", "Queda de desempenho por calor"];
+    let measured = ["Pontuação 1 núcleo", "Pontuação todos os núcleos", "Temperatura em repouso", "Temperatura máxima", "Fonte da temperatura", "Situação", "Estabilidade do desempenho"];
     let done = after_stress(false);
     assert_eq!(keys(&done), measured);
     assert_eq!(score(&done), ("1000".into(), "pontos · todos os núcleos"));

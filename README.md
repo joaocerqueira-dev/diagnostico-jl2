@@ -31,7 +31,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 
 ### Desempenho
 - Teste de estresse do processador de 1, 3 ou 10 minutos, com uma pontuação para 1 núcleo e outra para todos os núcleos.
-- Gráfico da temperatura e do uso ao longo do teste, com a **temperatura máxima** atingida e a queda de desempenho por calor.
+- Gráfico da temperatura e do uso ao longo do teste, com a **temperatura máxima** atingida e se o desempenho caiu até o fim.
 - Parada automática se a temperatura chegar a 100 °C.
 
 ### Otimização (Windows 10 e 11)
