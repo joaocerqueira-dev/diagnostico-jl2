@@ -54,10 +54,12 @@ $maxKB = ($arr | Measure-Object MaxCapacityEx -Sum).Sum
 if (-not $maxKB) { $maxKB = ($arr | Measure-Object MaxCapacity -Sum).Sum }
 $slots = ($arr | Measure-Object MemoryDevices -Sum).Sum
 $mods = @(Get-CimInstance Win32_PhysicalMemory)
+# The modules themselves: TotalPhysicalMemory leaves out what the video and the board keep (7.7 of 8 GB).
+$ram = ($mods | Measure-Object Capacity -Sum).Sum; if (-not $ram) { $ram = $cs.TotalPhysicalMemory }
 $tipos = @{ 20 = 'DDR'; 21 = 'DDR2'; 22 = 'DDR2'; 24 = 'DDR3'; 26 = 'DDR4'; 27 = 'LPDDR'; 28 = 'LPDDR2'; 29 = 'LPDDR3'; 30 = 'LPDDR4'; 34 = 'DDR5'; 35 = 'LPDDR5' }
 $tipo = $tipos[[int]$mods[0].SMBIOSMemoryType]
 $mem = @(
-    KV 'Total instalada' (GB $cs.TotalPhysicalMemory)
+    KV 'Total instalada' (GB $ram)
     KV 'Tipo' $tipo
     KV 'Capacidade máxima suportada' $(if ($maxKB) { '{0:N0} GB' -f ($maxKB / 1MB) })
     KV 'Slots totais' $slots
@@ -67,7 +69,9 @@ $n = 0
 foreach ($m in $mods) {
     $n++
     $vel = $m.ConfiguredClockSpeed; if (-not $vel) { $vel = $m.Speed }
-    $mem += KV ('Pente {0} ({1})' -f $n, $m.DeviceLocator) ('{0} {1} {2} MHz - {3} {4}' -f (GB $m.Capacity), $tipos[[int]$m.SMBIOSMemoryType], $vel, $m.Manufacturer, "$($m.PartNumber)".Trim())
+    # Some boards give the number of the maker instead of its name, which tells the client nothing.
+    $fab = "$($m.Manufacturer)".Trim(); if ($fab -match '^(0x)?(?=.*\d)[0-9A-F]{4,}$') { $fab = '' }
+    $mem += KV ('Pente {0} ({1})' -f $n, $m.DeviceLocator) ('{0} {1} {2} MHz - {3}' -f (GB $m.Capacity), $tipos[[int]$m.SMBIOSMemoryType], $vel, "$fab $($m.PartNumber)".Trim())
 }
 Sec 'Memória RAM' $mem
 
