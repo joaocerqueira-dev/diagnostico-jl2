@@ -787,6 +787,41 @@ impl Window {
     }
 }
 
+/// Regression: with the apps of Windows in the light theme, egui changed to a style without our colours after the first
+/// frame, and every text without a colour of its own was dark on dark.
+#[test]
+fn colours_dont_depend_on_the_theme_of_windows() {
+    for system in [egui::Theme::Light, egui::Theme::Dark] {
+        let ctx = egui::Context::default();
+        tema::apply(&ctx);
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {});
+            out.textures_delta.clear();
+        }
+        let style = ctx.global_style();
+        assert!(style.visuals.override_text_color.is_some() && style.visuals.dark_mode, "{system:?}");
+        assert_eq!(style.text_styles[&egui::TextStyle::Body].size, 15.0, "{system:?}");
+    }
+}
+
+/// Regression: the labels of the first screen of "Desempenho" didn't go to a second line, and pushed the card out of the window.
+#[test]
+fn first_screens_fit_in_the_window() {
+    for (tab, width) in [(1, 900.0), (1, 1160.0), (2, 900.0), (2, 1160.0)] {
+        let mut w = Window::new(tab);
+        let mut right = 0.0;
+        for _ in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 780.0))), ..Default::default() };
+            let app = &mut w.app;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = w.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            right = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.rect.right() + t.pos.x) } else { None }).fold(0.0, f32::max);
+        }
+        assert!(right > width / 2.0 && right <= width - 30.0, "tab {tab}: text up to {right} of {width}");
+    }
+}
+
 /// Regression: a backup could start on the drive being erased, and the other way around.
 #[test]
 fn backup_and_drive_exclude_each_other() {

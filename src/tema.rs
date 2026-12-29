@@ -94,7 +94,7 @@ pub fn apply(ctx: &egui::Context) {
     fonts.families.insert(semi(), with("sg-medium"));
     fonts.families.insert(bold(), with("sg-bold"));
     ctx.set_fonts(fonts);
-    ctx.global_style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(12.0, 8.0);
         s.spacing.button_padding = egui::vec2(16.0, 9.0);
         use egui::TextStyle::*;
@@ -136,6 +136,8 @@ pub fn set_light(ctx: &egui::Context, light: bool) {
         w.corner_radius = CornerRadius::same(R_MD);
         w.fg_stroke.color = p.text;
     }
+    // Otherwise egui follows the theme of Windows, whose style wouldn't have these colours.
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.set_visuals(v);
 }
 
@@ -193,8 +195,14 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
 /// Neutral chip (feature lists).
 pub fn chip(ui: &mut Ui, text: &str) {
     let p = c();
+    let text = RichText::new(text).color(p.muted).size(13.0);
+    // A frame doesn't go to the next line by itself: its width is only known after it is drawn. 30: margins and border.
+    let width = egui::WidgetText::from(text.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x + 30.0;
+    if width > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
     Frame::new().fill(p.surface2).stroke(Stroke::new(1.0, p.border)).corner_radius(R_PILL).inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
-        ui.add(egui::Label::new(RichText::new(text).color(p.muted).size(13.0)).extend());
+        ui.add(egui::Label::new(text).extend());
     });
 }
 
