@@ -242,6 +242,8 @@ struct App {
     backup: backup::Backup,
     etiqueta: Option<etiqueta::Etiqueta>,
     closing: Closing,
+    /// The size of the screen was already looked at.
+    placed: bool,
 }
 
 /// What happens to the window when there is work that can't just be dropped.
@@ -261,7 +263,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(15);
 
 impl App {
     fn new(shot: Option<String>, tab: usize) -> Self {
-        App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None, closing: Closing::No }
+        App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None, closing: Closing::No, placed: false }
     }
 
     fn start(&mut self) {
@@ -334,6 +336,15 @@ impl Drop for App {
 impl eframe::App for App {
     /// Runs before every frame, and also while the window is minimized, when `ui` doesn't.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Before the first drawing: on a small screen the window takes all of it, and Windows itself leaves the taskbar out.
+        if !self.placed {
+            if let (Some(screen), Some(inner), Some(outer)) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect, i.viewport().outer_rect)) {
+                self.placed = true;
+                if self.shot.is_none() {
+                    ctx.send_viewport_cmd(if fits(inner.size(), screen) { egui::ViewportCommand::OuterPosition(above_the_taskbar(inner, outer)) } else { egui::ViewportCommand::Maximized(true) });
+                }
+            }
+        }
         // Jobs only start in `ui`, on this same thread, so these are still true when a button is clicked.
         self.usb.backup_running = self.backup.running();
         self.backup.usb_writing = self.usb.writing();
@@ -708,13 +719,42 @@ fn lean_scripts_do_the_same() {
     }
 }
 
+/// Whether a window of this size leaves room for the taskbar and its own title.
+fn fits(window: egui::Vec2, screen: egui::Vec2) -> bool {
+    window.x <= screen.x && window.y + 80.0 <= screen.y
+}
+
+/// The taskbar, 40 points high in Windows 10 and 48 in 11.
+const TASKBAR: f32 = 48.0;
+
+/// eframe puts the middle of the drawing in the middle of the screen, and forgets the title of the window and the taskbar.
+fn above_the_taskbar(inner: egui::Rect, outer: egui::Rect) -> egui::Pos2 {
+    outer.min - egui::vec2(0.0, (TASKBAR + outer.height() - inner.height()) / 2.0)
+}
+
+/// Regression: at 1920 x 1080 and 125%, the bottom of the window opened below the screen.
+#[test]
+fn the_window_opens_inside_the_screen() {
+    let window = egui::vec2(1160.0, 740.0);
+    let screen = |x: f32, y: f32, zoom: f32| egui::vec2(x / zoom, y / zoom);
+    assert!(fits(window, screen(1920.0, 1080.0, 1.0)) && fits(window, screen(1920.0, 1080.0, 1.25)));
+    assert!(!fits(window, screen(1920.0, 1080.0, 1.5)) && !fits(window, screen(1366.0, 768.0, 1.0)) && !fits(window, screen(1024.0, 768.0, 1.0)));
+    // Where eframe opens it, with 31 points of title.
+    for s in [screen(1920.0, 1080.0, 1.0), screen(1920.0, 1080.0, 1.25), egui::vec2(1160.0, 820.0)] {
+        let top = (s.y - window.y) / 2.0;
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, top), window + egui::vec2(0.0, 31.0));
+        let y = above_the_taskbar(egui::Rect::from_min_size(egui::pos2(0.0, top + 31.0), window), outer).y;
+        assert!(y >= 0.0 && y + outer.height() <= s.y - TASKBAR, "{s:?}: {y}");
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(5);
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned());
 
-    let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
-    let mut opts = eframe::NativeOptions::default();
+    let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 740.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
+    let mut opts = eframe::NativeOptions { centered: true, ..Default::default() };
     if shot.is_some() {
         vp = vp.with_active(false);
         #[cfg(windows)]
