@@ -629,7 +629,7 @@ struct Plan {
     bucket: String,
 }
 
-/// Name of the backup started at `t` (since 1970). Local ones still go through `claim`; the cloud can't be asked
+/// Name of the backup started at `t` (since 1970, in local time). Local ones still go through `claim`; the cloud can't be asked
 /// cheaply whether a name is taken, so there the milliseconds make it unique.
 fn backup_name(t: Duration, mode: Mode) -> String {
     let secs = t.as_secs();
@@ -732,7 +732,8 @@ fn stored(p: &Path) -> bool {
 }
 
 fn zip_time(p: &Path) -> Option<zip::DateTime> {
-    let t = std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    // A .zip keeps local times.
+    let t = super::local(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?).as_secs();
     let (y, m, d) = super::civil((t / 86400) as i64);
     zip::DateTime::from_date_and_time(y as u16, m as u8, d as u8, (t % 86400 / 3600) as u8, (t % 3600 / 60) as u8, (t % 60) as u8).ok()
 }
@@ -749,7 +750,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             return Err(format!("Espaço insuficiente no destino: há {} livres e o backup precisa de {}.", size(free), needed(plan.total_bytes, plan.zip)));
         }
     }
-    let base = backup_name(since_1970(), Mode::Local);
+    let base = backup_name(super::local(since_1970()), Mode::Local);
     let mut buf = vec![0u8; CHUNK];
     let real_sources: Vec<PathBuf> = plan.sources.iter().map(|(_, s)| real(s)).collect();
     let skip = |p: &Path, why: String| lk(job).skipped.push((p.display().to_string(), why));
@@ -1035,7 +1036,7 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
     if !connected(plan.provider) {
         return Err(format!("Conecte a conta {} primeiro.", plan.provider.label()));
     }
-    let base = backup_name(since_1970(), Mode::Cloud);
+    let base = backup_name(super::local(since_1970()), Mode::Cloud);
     let bucket = if plan.provider == Provider::S3 { format!("{}/", plan.bucket.trim().trim_matches('/')) } else { String::new() };
     let root = format!("{}:{bucket}JL2-Backup/{base}", plan.provider.remote());
     lk(job).dest = format!("{} › JL2-Backup/{base}", plan.provider.label());

@@ -164,12 +164,51 @@ fn as_text(sections: &[Section], when: &str) -> String {
     s
 }
 
+/// Seconds from UTC to the clock of this computer. Asked once.
+fn utc_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FileTimeToLocalFileTime(utc: *const u64, local: *mut u64) -> i32;
+            }
+            // Any date will do: Windows applies today's offset to all of them. In tenths of microseconds.
+            let (utc, mut local) = (130_000_000_000_000_000u64, 0u64);
+            // SAFETY: both point to 8 bytes (a FILETIME) that outlive the call.
+            let ok = unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0;
+            if ok { (local as i64 - utc as i64) / 10_000_000 } else { 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            // "-0300"
+            let out = std::process::Command::new("date").arg("+%z").output().ok();
+            let n = out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i64>().ok()).unwrap_or(0);
+            (n / 100 * 60 + n % 100) * 60
+        }
+    })
+}
+
+/// A time since 1970, moved from UTC.
+fn shift(t: Duration, offset: i64) -> Duration {
+    let by = Duration::from_secs(offset.unsigned_abs());
+    if offset < 0 { t.saturating_sub(by) } else { t + by }
+}
+
+/// A time since 1970 as the clock of this computer shows it: what people read is never in UTC.
+fn local(t: Duration) -> Duration {
+    shift(t, utc_offset())
+}
+
+fn clock(t: Duration) -> String {
+    let secs = t.as_secs();
+    let (y, m, d) = civil((secs / 86400) as i64);
+    format!("{d:02}/{m:02}/{y} {:02}:{:02}", secs % 86400 / 3600, secs % 3600 / 60)
+}
+
 fn now() -> String {
-    // Local time without extra crates: ask the OS shell would be overkill; UTC offset ignored.
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let days = secs / 86400;
-    let (y, m, d) = civil(days as i64);
-    format!("{d:02}/{m:02}/{y} {:02}:{:02} (UTC)", secs % 86400 / 3600, secs % 3600 / 60)
+    clock(local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()))
 }
 
 fn civil(z: i64) -> (i64, i64, i64) {
@@ -784,6 +823,21 @@ impl Window {
         self.frame(vec![egui::Event::PointerMoved(pos)]);
         self.frame(vec![button(true)]);
         self.frame(vec![button(false)]);
+    }
+}
+
+/// Regression: the sheet, the PDF and the name of the backups were in UTC: at 22:08 in Brazil they said 01:08 of the next day.
+#[test]
+fn times_are_the_ones_of_the_clock() {
+    let utc = Duration::from_secs(1_798_506_480);
+    assert_eq!((clock(utc), clock(shift(utc, -3 * 3600)), clock(shift(utc, 19_800))), ("29/12/2026 01:08".into(), "28/12/2026 22:08".into(), "29/12/2026 06:38".into()));
+    // Real offsets are whole quarters of an hour, from -12 to +14.
+    assert!(utc_offset() % 900 == 0 && (-12 * 3600..=14 * 3600).contains(&utc_offset()), "{}", utc_offset());
+    #[cfg(windows)]
+    {
+        let read = || run_ps("Get-Date -Format 'dd/MM/yyyy HH:mm'").unwrap().trim().replace('-', "/");
+        let (before, ours, after) = (read(), now(), read());
+        assert!(ours == before || ours == after, "{before} | {ours} | {after}");
     }
 }
 
