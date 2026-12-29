@@ -168,12 +168,15 @@ pub fn build(sections: &[Section], highlights: &[(&str, String, String)], when: 
         d.y -= 24.0;
         for (n, it) in sec.i.iter().enumerate() {
             let lines = wrap(&it.v, 9.5, true, vmax);
-            let h = 8.0 + 12.0 * lines.len() as f32;
+            let names = wrap(&it.k, 9.5, false, vx - kx - 8.0);
+            let h = 8.0 + 12.0 * lines.len().max(names.len()) as f32;
             d.need(h);
             if n % 2 == 1 {
                 d.rect(M, d.y - h, W - 2.0 * M, h, ZEBRA);
             }
-            d.text(kx, d.y - 13.5, 9.5, false, MUTED, &it.k);
+            for (l, line) in names.iter().enumerate() {
+                d.text(kx, d.y - 13.5 - 12.0 * l as f32, 9.5, false, MUTED, line);
+            }
             let color = match it.v.split([' ', '-']).next().unwrap_or("") {
                 "Boa" | "Normal" | "Saudável" | "Ativado" => (0.06, 0.60, 0.40),
                 "Atenção" | "Alerta" => (0.80, 0.52, 0.02),
@@ -254,4 +257,36 @@ fn pdf_is_well_formed() {
     let xref: usize = ascii(&pdf[sx..]).lines().next().unwrap().parse().unwrap();
     let entry = ascii(&pdf[xref..]).lines().nth(4).unwrap()[..10].parse::<usize>().unwrap();
     assert!(pdf[entry..].starts_with(b"2 0 obj"));
+}
+
+/// Regression: "Bluetooth Device (Personal Area Network)" touched its MAC address.
+#[test]
+fn long_names_dont_touch_the_value() {
+    let name = "Bluetooth Device (Personal Area Network)";
+    let pdf = build(&[Section { t: "Rede".into(), i: vec![super::kv(name, "MAC 00"), super::kv("Curto", "x")] }], &[], "01/01/2026", "PC");
+    let has = |text: &str| {
+        let mut s = vec![b'('];
+        encode(text, &mut s);
+        s.extend(b") Tj");
+        pdf.windows(s.len()).any(|w| w == s)
+    };
+    assert!(!has(name) && has("Bluetooth Device (Personal Area") && has("Network)") && has("Curto") && has("MAC 00"));
+}
+
+/// Regression: "Saúde: Boa", in green, only because Windows had no alert about the disk.
+#[test]
+fn a_disk_without_alerts_is_not_called_good() {
+    let s = include_str!("coletar.ps1");
+    assert!(!s.contains("'Boa'"));
+    let text = s.split_once("$semAlerta = '").unwrap().1.split_once('\'').unwrap().0;
+    assert!(s.contains("'Healthy' { $semAlerta }") && s.contains("-eq 'OK') { $semAlerta }"));
+    assert!(!text.contains("aba"), "the client reads this on paper");
+    assert_eq!(super::tema::status_color(text), None);
+    // Whole, on one line, in the colour of ordinary text.
+    let pdf = build(&[Section { t: "Disco 1".into(), i: vec![super::kv("Saúde", text)] }], &[], "01/01/2026", "PC");
+    let mut row = format!("BT {:.3} {:.3} {:.3} rg /F2 9.5 Tf ", TEXT.0, TEXT.1, TEXT.2).into_bytes();
+    let at = pdf.windows(row.len()).position(|w| w == row).expect("not in the ordinary colour");
+    row.clear();
+    encode(text, &mut row);
+    assert!(pdf[at..].windows(row.len()).any(|w| w == row), "broken in two lines");
 }

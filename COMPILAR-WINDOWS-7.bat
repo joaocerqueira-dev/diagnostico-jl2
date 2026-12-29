@@ -9,15 +9,10 @@ echo   Os .exe gerados funcionam no Windows 7 SP1 e mais novos.
 echo ============================================================
 echo.
 
-where cargo >nul 2>nul
-if errorlevel 1 (
-    echo O compilador Rust nao esta instalado. Instalando agora...
-    winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements
-    if errorlevel 1 goto erro_rust
-    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-    set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-    rustup default stable
-)
+echo Conferindo o compilador (o que faltar e instalado sozinho)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0preparar-compilador.ps1"
+if errorlevel 1 goto erro_rust
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 rem O suporte a Windows 7 so existe na versao "nightly" do Rust, que recompila a biblioteca padrao.
 echo Preparando o compilador para Windows 7...

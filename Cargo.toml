@@ -30,6 +30,10 @@ eframe = { version = "0.38.0", default-features = false, features = ["x11", "way
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
 
+# The signature of the driver and the registry (sensor.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Registry"] }
+
 [profile.release]
 opt-level = 3
 strip = true

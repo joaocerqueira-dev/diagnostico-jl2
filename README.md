@@ -24,14 +24,15 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 - **Copiar:** copia a ficha como texto.
 
 ### Saúde do disco
-- Setores defeituosos, realocados e pendentes, além de erros de leitura e escrita (SMART).
+- Setores realocados, pendentes e incorrigíveis, além de erros de leitura e escrita (SMART).
 - Desgaste e vida útil do SSD, temperatura e horas ligado.
 - Verificação do sistema de arquivos de cada unidade.
 - Cada disco recebe um veredito: **Boa**, **Atenção** ou **Ruim**.
+- Teste de velocidade de leitura e escrita da unidade escolhida, com um arquivo temporário de 1 GiB apagado no fim.
 
 ### Desempenho
 - Teste de estresse do processador de 1, 3 ou 10 minutos, com uma pontuação para 1 núcleo e outra para todos os núcleos.
-- Gráfico da temperatura e do uso ao longo do teste, com a **temperatura máxima** atingida e a queda de desempenho por calor.
+- Gráfico da temperatura e do uso ao longo do teste, com a **temperatura máxima** atingida e se o desempenho caiu até o fim.
 - Parada automática se a temperatura chegar a 100 °C.
 
 ### Otimização (Windows 10 e 11)
@@ -70,7 +71,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 ## Como gerar o programa (Windows)
 
 1. Baixe este repositório: botão **Code → Download ZIP**, depois extraia a pasta.
-2. Dê dois cliques em **`COMPILAR-NO-WINDOWS.bat`**. Se o compilador Rust não estiver instalado, o script instala sozinho; a primeira vez leva alguns minutos.
+2. Dê dois cliques em **`COMPILAR-NO-WINDOWS.bat`**. Se o compilador (Rust e Build Tools da Microsoft) não estiver instalado, o script instala sozinho; a primeira vez leva alguns minutos.
 3. Ao terminar, o arquivo **`Ficha Tecnica.exe`** aparece na pasta.
 
 Quem já tem o Rust instalado pode compilar direto:
@@ -92,7 +93,7 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 
 
 - Ao abrir, o Windows pede **permissão de administrador**. Ela é necessária para ler os contadores dos discos e os sensores de temperatura.
-- Se o teste de desempenho não mostrar a temperatura, clique em **"Instalar leitor de temperatura"**. Isso instala o LibreHardwareMonitor (gratuito) e precisa de internet uma única vez.
+- Se o teste de desempenho não mostrar a temperatura, clique em **"Instalar leitor de temperatura"** (Windows 10 versão 1809 ou mais novo, 64 bits). O programa baixa o LibreHardwareMonitor, instala o driver assinado PawnIO e só diz "Instalado" depois de ler o processador. Os dois são gratuitos e precisam de internet uma única vez. O driver fica no computador; para tirar, desinstale o PawnIO nos aplicativos do Windows.
 - A análise de saúde do disco pode levar alguns minutos, porque verifica o sistema de arquivos de cada unidade.
 
 ## Estrutura
@@ -103,7 +104,9 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 | `src/saude.rs`, `src/saude.ps1` | Saúde do disco |
 | `src/backup.rs` | Backup antes de formatar (local e nuvem) |
 | `src/teste.rs`, `src/temperatura.ps1` | Teste de desempenho e leitura de temperatura |
+| `src/sensor.rs` | Instalação do leitor de temperatura |
 | `src/coletar.ps1` | Coleta das informações no Windows |
+| `preparar-compilador.ps1` | Instala o que faltar para compilar (usado pelos `COMPILAR-*.bat`) |
 | `src/otimizar.rs` | Otimização do Windows |
 | `src/usb.rs`, `src/usb_*.ps1` | Download de ISO e pendrive bootável |
 | `src/tema.rs` | Design system (cores, fontes, componentes) |

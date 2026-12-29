@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, test))]
+mod nvme;
+#[cfg(any(windows, test))]
+mod sensor;
 mod otimizar;
 mod pdf;
 mod saude;
@@ -14,6 +18,7 @@ mod teste;
 mod usb;
 mod backup;
 mod etiqueta;
+mod velocidade;
 
 #[derive(Deserialize, Clone)]
 struct Item {
@@ -57,11 +62,18 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
+/// The script without comment lines and indentation: Windows takes at most 32,767 characters in a command line, and each
+/// one of the script becomes 2.7 of them. Safe because no script here has a text that spans lines (see the test).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lean(script: &str) -> String {
+    script.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with('#')).collect::<Vec<_>>().join("\n")
+}
+
 /// Builds a hidden PowerShell process running `script` (Windows only).
 #[cfg(windows)]
 fn ps_command(script: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let utf16: Vec<u8> = lean(script).encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &b64(&utf16)])
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -154,12 +166,51 @@ fn as_text(sections: &[Section], when: &str) -> String {
     s
 }
 
+/// Seconds from UTC to the clock of this computer. Asked once.
+fn utc_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FileTimeToLocalFileTime(utc: *const u64, local: *mut u64) -> i32;
+            }
+            // Any date will do: Windows applies today's offset to all of them. In tenths of microseconds.
+            let (utc, mut local) = (130_000_000_000_000_000u64, 0u64);
+            // SAFETY: both point to 8 bytes (a FILETIME) that outlive the call.
+            let ok = unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0;
+            if ok { (local as i64 - utc as i64) / 10_000_000 } else { 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            // "-0300"
+            let out = std::process::Command::new("date").arg("+%z").output().ok();
+            let n = out.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i64>().ok()).unwrap_or(0);
+            (n / 100 * 60 + n % 100) * 60
+        }
+    })
+}
+
+/// A time since 1970, moved from UTC.
+fn shift(t: Duration, offset: i64) -> Duration {
+    let by = Duration::from_secs(offset.unsigned_abs());
+    if offset < 0 { t.saturating_sub(by) } else { t + by }
+}
+
+/// A time since 1970 as the clock of this computer shows it: what people read is never in UTC.
+fn local(t: Duration) -> Duration {
+    shift(t, utc_offset())
+}
+
+fn clock(t: Duration) -> String {
+    let secs = t.as_secs();
+    let (y, m, d) = civil((secs / 86400) as i64);
+    format!("{d:02}/{m:02}/{y} {:02}:{:02}", secs % 86400 / 3600, secs % 3600 / 60)
+}
+
 fn now() -> String {
-    // Local time without extra crates: ask the OS shell would be overkill; UTC offset ignored.
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let days = secs / 86400;
-    let (y, m, d) = civil(days as i64);
-    format!("{d:02}/{m:02}/{y} {:02}:{:02} (UTC)", secs % 86400 / 3600, secs % 3600 / 60)
+    clock(local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()))
 }
 
 fn civil(z: i64) -> (i64, i64, i64) {
@@ -191,6 +242,8 @@ struct App {
     backup: backup::Backup,
     etiqueta: Option<etiqueta::Etiqueta>,
     closing: Closing,
+    /// The size of the screen was already looked at.
+    placed: bool,
 }
 
 /// What happens to the window when there is work that can't just be dropped.
@@ -210,7 +263,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(15);
 
 impl App {
     fn new(shot: Option<String>, tab: usize) -> Self {
-        App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None, closing: Closing::No }
+        App { sections: None, rx: None, when: String::new(), status: String::new(), status_err: false, shot, frames: 0, done: Default::default(), tab, saude: Default::default(), teste: Default::default(), otimizar: Default::default(), usb: Default::default(), backup: Default::default(), etiqueta: None, closing: Closing::No, placed: false }
     }
 
     fn start(&mut self) {
@@ -283,11 +336,22 @@ impl Drop for App {
 impl eframe::App for App {
     /// Runs before every frame, and also while the window is minimized, when `ui` doesn't.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Before the first drawing: on a small screen the window takes all of it, and Windows itself leaves the taskbar out.
+        if !self.placed {
+            if let (Some(screen), Some(inner), Some(outer)) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect, i.viewport().outer_rect)) {
+                self.placed = true;
+                if self.shot.is_none() {
+                    ctx.send_viewport_cmd(if fits(inner.size(), screen) { egui::ViewportCommand::OuterPosition(above_the_taskbar(inner, outer)) } else { egui::ViewportCommand::Maximized(true) });
+                }
+            }
+        }
         // Jobs only start in `ui`, on this same thread, so these are still true when a button is clicked.
         self.usb.backup_running = self.backup.running();
         self.backup.usb_writing = self.usb.writing();
         let working = self.usb.writing() || self.backup.running();
         WORKING.store(working, Relaxed);
+        self.saude.speed.poll(ctx);
+        self.saude.speed.blocked = working || self.teste.running();
         if !working {
             match self.closing {
                 Closing::Waiting(_) => {
@@ -391,6 +455,11 @@ impl eframe::App for App {
                         usb::open_url(WMF_URL);
                     }
                 });
+            }
+            // The other jobs would fight the speed test for the disk and the processor, and spoil its numbers.
+            if self.saude.speed.running() && (2..=5).contains(&self.tab) {
+                notice(ui, "Há um teste de velocidade do disco em andamento. Espere terminar, ou pare o teste na aba Saúde do disco.");
+                ui.disable();
             }
             match self.tab {
                 1 => return self.saude.ui(ui),
@@ -622,13 +691,70 @@ fn b64_matches_rfc4648() {
     assert_eq!(b64(b"foobar"), "Zm9vYmFy");
 }
 
+#[test]
+fn lean_scripts_do_the_same() {
+    assert_eq!(lean("# note\nif ($a) {\n    # note\n\n    'x #1'  # note\n}\n"), "if ($a) {\n'x #1'  # note\n}");
+    let scripts = [
+        include_str!("coletar.ps1"),
+        include_str!("saude.ps1"),
+        include_str!("temperatura.ps1"),
+        include_str!("usb_gravar.ps1"),
+        include_str!("usb_listar.ps1"),
+    ];
+    for line in scripts.iter().flat_map(|s| s.lines()) {
+        // A text still open at the end of the line would go on in the next one, where spaces and "#" matter.
+        let (mut open, mut last) = (None, ' ');
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match open {
+                None if c == '#' && " \t;{(".contains(last) => break,
+                None if c == '\'' || c == '"' => open = Some(c),
+                Some(q) if c == q => open = None,
+                _ if c == '`' && open != Some('\'') => assert!(chars.next().is_some(), "goes on in the next line: {line}"),
+                _ => {}
+            }
+            last = c;
+        }
+        assert_eq!(open, None, "{line}");
+    }
+}
+
+/// Whether a window of this size leaves room for the taskbar and its own title.
+fn fits(window: egui::Vec2, screen: egui::Vec2) -> bool {
+    window.x <= screen.x && window.y + 80.0 <= screen.y
+}
+
+/// The taskbar, 40 points high in Windows 10 and 48 in 11.
+const TASKBAR: f32 = 48.0;
+
+/// eframe puts the middle of the drawing in the middle of the screen, and forgets the title of the window and the taskbar.
+fn above_the_taskbar(inner: egui::Rect, outer: egui::Rect) -> egui::Pos2 {
+    outer.min - egui::vec2(0.0, (TASKBAR + outer.height() - inner.height()) / 2.0)
+}
+
+/// Regression: at 1920 x 1080 and 125%, the bottom of the window opened below the screen.
+#[test]
+fn the_window_opens_inside_the_screen() {
+    let window = egui::vec2(1160.0, 740.0);
+    let screen = |x: f32, y: f32, zoom: f32| egui::vec2(x / zoom, y / zoom);
+    assert!(fits(window, screen(1920.0, 1080.0, 1.0)) && fits(window, screen(1920.0, 1080.0, 1.25)));
+    assert!(!fits(window, screen(1920.0, 1080.0, 1.5)) && !fits(window, screen(1366.0, 768.0, 1.0)) && !fits(window, screen(1024.0, 768.0, 1.0)));
+    // Where eframe opens it, with 31 points of title.
+    for s in [screen(1920.0, 1080.0, 1.0), screen(1920.0, 1080.0, 1.25), egui::vec2(1160.0, 820.0)] {
+        let top = (s.y - window.y) / 2.0;
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, top), window + egui::vec2(0.0, 31.0));
+        let y = above_the_taskbar(egui::Rect::from_min_size(egui::pos2(0.0, top + 31.0), window), outer).y;
+        assert!(y >= 0.0 && y + outer.height() <= s.y - TASKBAR, "{s:?}: {y}");
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let tab = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)?.parse().ok()).unwrap_or(0usize).min(5);
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned());
 
-    let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 780.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
-    let mut opts = eframe::NativeOptions::default();
+    let mut vp = egui::ViewportBuilder::default().with_inner_size([1160.0, 740.0]).with_min_inner_size([900.0, 600.0]).with_title("Ficha Técnica do Computador");
+    let mut opts = eframe::NativeOptions { centered: true, ..Default::default() };
     if shot.is_some() {
         vp = vp.with_active(false);
         #[cfg(windows)]
@@ -731,6 +857,20 @@ impl Window {
         self.frame(vec![]).into_iter().map(|(t, _)| t + "\n").collect()
     }
 
+    /// How far the texts go in a window of this width.
+    fn right_edge(&mut self, width: f32) -> f32 {
+        let mut right = 0.0;
+        for _ in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 780.0))), ..Default::default() };
+            let app = &mut self.app;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            right = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.rect.right() + t.pos.x) } else { None }).fold(0.0, f32::max);
+        }
+        right
+    }
+
     fn click(&mut self, label: &str) {
         self.texts();
         let pos = self.frame(vec![]).into_iter().rev().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no \"{label}\" on the screen")).1;
@@ -738,6 +878,47 @@ impl Window {
         self.frame(vec![egui::Event::PointerMoved(pos)]);
         self.frame(vec![button(true)]);
         self.frame(vec![button(false)]);
+    }
+}
+
+/// Regression: the sheet, the PDF and the name of the backups were in UTC: at 22:08 in Brazil they said 01:08 of the next day.
+#[test]
+fn times_are_the_ones_of_the_clock() {
+    let utc = Duration::from_secs(1_798_506_480);
+    assert_eq!((clock(utc), clock(shift(utc, -3 * 3600)), clock(shift(utc, 19_800))), ("29/12/2026 01:08".into(), "28/12/2026 22:08".into(), "29/12/2026 06:38".into()));
+    // Real offsets are whole quarters of an hour, from -12 to +14.
+    assert!(utc_offset() % 900 == 0 && (-12 * 3600..=14 * 3600).contains(&utc_offset()), "{}", utc_offset());
+    #[cfg(windows)]
+    {
+        let read = || run_ps("Get-Date -Format 'dd/MM/yyyy HH:mm'").unwrap().trim().replace('-', "/");
+        let (before, ours, after) = (read(), now(), read());
+        assert!(ours == before || ours == after, "{before} | {ours} | {after}");
+    }
+}
+
+/// Regression: with the apps of Windows in the light theme, egui changed to a style without our colours after the first
+/// frame, and every text without a colour of its own was dark on dark.
+#[test]
+fn colours_dont_depend_on_the_theme_of_windows() {
+    for system in [egui::Theme::Light, egui::Theme::Dark] {
+        let ctx = egui::Context::default();
+        tema::apply(&ctx);
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {});
+            out.textures_delta.clear();
+        }
+        let style = ctx.global_style();
+        assert!(style.visuals.override_text_color.is_some() && style.visuals.dark_mode, "{system:?}");
+        assert_eq!(style.text_styles[&egui::TextStyle::Body].size, 15.0, "{system:?}");
+    }
+}
+
+/// Regression: the labels of the first screen of "Desempenho" didn't go to a second line, and pushed the card out of the window.
+#[test]
+fn first_screens_fit_in_the_window() {
+    for (tab, width) in [(1, 900.0), (1, 1160.0), (2, 900.0), (2, 1160.0)] {
+        let right = Window::new(tab).right_edge(width);
+        assert!(right > width / 2.0 && right <= width - 30.0, "tab {tab}: text up to {right} of {width}");
     }
 }
 
@@ -858,4 +1039,35 @@ fn closing_without_work_is_immediate() {
     assert!(w.texts().contains("Fechar o programa?"));
     end();
     assert!(!w.texts().contains("Fechar o programa?") && !w.closed);
+}
+
+/// The speed test, the processor test, the backup and the drive never run at the same time.
+#[test]
+fn speed_test_runs_alone() {
+    let mut w = Window::new(1);
+    w.app.saude.speed = velocidade::Velocidade::fake(&["C:\\"]);
+    assert!(!w.texts().contains("Espere o backup"));
+    let (_, end) = backup::fake_job(&mut w.app.backup, false);
+    assert!(w.texts().contains("Espere o backup"));
+    end();
+    assert!(!w.texts().contains("Espere o backup"));
+
+    let end = w.app.saude.speed.fake_job();
+    for (tab, button) in [(2, "Iniciar teste"), (5, "Iniciar backup")] {
+        w.app.tab = tab;
+        assert!(w.texts().contains("Há um teste de velocidade do disco em andamento"), "tab {tab}");
+        w.click(button);
+        assert!(!w.app.teste.running() && !w.app.backup.running(), "tab {tab}");
+    }
+    // It ended with another tab open.
+    end();
+    w.app.tab = 2;
+    assert!(!w.texts().contains("Há um teste de velocidade"));
+    // Now the other way around.
+    w.click("Iniciar teste");
+    assert!(w.app.teste.running());
+    w.app.tab = 1;
+    assert!(w.texts().contains("Espere o backup"));
+    w.app.tab = 2;
+    w.click("Parar");
 }

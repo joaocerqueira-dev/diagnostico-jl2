@@ -54,10 +54,12 @@ $maxKB = ($arr | Measure-Object MaxCapacityEx -Sum).Sum
 if (-not $maxKB) { $maxKB = ($arr | Measure-Object MaxCapacity -Sum).Sum }
 $slots = ($arr | Measure-Object MemoryDevices -Sum).Sum
 $mods = @(Get-CimInstance Win32_PhysicalMemory)
+# The modules themselves: TotalPhysicalMemory leaves out what the video and the board keep (7.7 of 8 GB).
+$ram = ($mods | Measure-Object Capacity -Sum).Sum; if (-not $ram) { $ram = $cs.TotalPhysicalMemory }
 $tipos = @{ 20 = 'DDR'; 21 = 'DDR2'; 22 = 'DDR2'; 24 = 'DDR3'; 26 = 'DDR4'; 27 = 'LPDDR'; 28 = 'LPDDR2'; 29 = 'LPDDR3'; 30 = 'LPDDR4'; 34 = 'DDR5'; 35 = 'LPDDR5' }
 $tipo = $tipos[[int]$mods[0].SMBIOSMemoryType]
 $mem = @(
-    KV 'Total instalada' (GB $cs.TotalPhysicalMemory)
+    KV 'Total instalada' (GB $ram)
     KV 'Tipo' $tipo
     KV 'Capacidade máxima suportada' $(if ($maxKB) { '{0:N0} GB' -f ($maxKB / 1MB) })
     KV 'Slots totais' $slots
@@ -67,7 +69,9 @@ $n = 0
 foreach ($m in $mods) {
     $n++
     $vel = $m.ConfiguredClockSpeed; if (-not $vel) { $vel = $m.Speed }
-    $mem += KV ('Pente {0} ({1})' -f $n, $m.DeviceLocator) ('{0} {1} {2} MHz - {3} {4}' -f (GB $m.Capacity), $tipos[[int]$m.SMBIOSMemoryType], $vel, $m.Manufacturer, "$($m.PartNumber)".Trim())
+    # Some boards give the number of the maker instead of its name, which tells the client nothing.
+    $fab = "$($m.Manufacturer)".Trim(); if ($fab -match '^(0x)?(?=.*\d)[0-9A-F]{4,}$') { $fab = '' }
+    $mem += KV ('Pente {0} ({1})' -f $n, $m.DeviceLocator) ('{0} {1} {2} MHz - {3}' -f (GB $m.Capacity), $tipos[[int]$m.SMBIOSMemoryType], $vel, "$fab $($m.PartNumber)".Trim())
 }
 Sec 'Memória RAM' $mem
 
@@ -84,6 +88,8 @@ Sec 'Placa-mãe' @(
 )
 
 $i = 0
+# "Healthy"/"OK" only means that Windows has no complaint; the disk itself is read in saude.ps1, which takes longer.
+$semAlerta = 'Sem alerta do Windows'
 if (-not (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
     # Windows 7: no Storage cmdlets; WMI has the model, size and connection (SSD vs HD only from the name).
     foreach ($d in @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {
@@ -93,7 +99,7 @@ if (-not (Get-Command Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
             KV 'Tipo' $(if ($d.Model -match 'SSD|NVMe|Solid') { 'SSD' } else { 'Não informado' })
             KV 'Capacidade' (GB $d.Size)
             KV 'Conexão' $d.InterfaceType
-            KV 'Saúde' $(if ($d.Status -eq 'OK') { 'Boa' } elseif ($d.Status -eq 'Pred Fail') { 'Ruim' } else { $d.Status })
+            KV 'Saúde' $(if ($d.Status -eq 'OK') { $semAlerta } elseif ($d.Status -eq 'Pred Fail') { 'Ruim' } else { $d.Status })
             KV 'Nº de série' "$($d.SerialNumber)".Trim()
         )
     }
@@ -104,7 +110,7 @@ foreach ($d in Get-PhysicalDisk | Sort-Object { [int]$_.DeviceId }) {
     $mt = [string]$d.MediaType
     $t = if ($mt -in 'SSD', '4') { 'SSD' } elseif ($mt -in 'HDD', '3') { 'HD' } else { 'Não informado' }
     if ($bus -in 'NVMe', '17') { $t = 'SSD NVMe'; $bus = 'NVMe' }
-    $saude = switch ([string]$d.HealthStatus) { 'Healthy' { 'Boa' } 'Warning' { 'Atenção' } 'Unhealthy' { 'Ruim' } default { [string]$d.HealthStatus } }
+    $saude = switch ([string]$d.HealthStatus) { 'Healthy' { $semAlerta } 'Warning' { 'Atenção' } 'Unhealthy' { 'Ruim' } default { [string]$d.HealthStatus } }
     Sec ('Disco {0}' -f $i) @(
         KV 'Modelo' $d.FriendlyName
         KV 'Tipo' $t

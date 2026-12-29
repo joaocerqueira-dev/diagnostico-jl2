@@ -65,10 +65,10 @@ Remove-Item "$env:windir\Prefetch\*" -Force -ErrorAction SilentlyContinue
     Tweak {
         cat: "Inicialização e serviços",
         title: "Apps desnecessários na inicialização",
-        desc: "Desativa a abertura automática de apps comuns que não são essenciais (Spotify, Discord, Steam, Teams pessoal, Edge em segundo plano...). Dá para reativar no Gerenciador de Tarefas.",
+        desc: "Desativa a abertura automática de apps comuns que não são essenciais (Spotify, Discord, Steam, Edge em segundo plano...). Dá para reativar no Gerenciador de Tarefas.",
         rec: false,
         ps: r#"
-$pat = 'Spotify|Discord|Steam|EpicGames|Skype|Teams|Zoom|CCleaner|uTorrent|qBittorrent|EADM|Origin|Battle\.net|GalaxyClient|Opera Browser Assistant|MicrosoftEdgeAutoLaunch|AdobeGCInvoker|Adobe Creative Cloud|Lghub|Razer'
+$pat = 'Spotify|Discord|\bSteam\b|EpicGames|Skype|\bZoom\b|CCleaner|uTorrent|qBittorrent|EADM|\bOrigin\b|Battle\.net|GalaxyClient|Opera Browser Assistant|MicrosoftEdgeAutoLaunch|AdobeGCInvoker|Adobe Creative Cloud|Lghub|Razer'
 $sets = @(
     @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'),
     @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'),
@@ -79,9 +79,8 @@ foreach ($s in $sets) {
     $run = Get-Item $s[0] -ErrorAction SilentlyContinue; if (-not $run) { continue }
     foreach ($name in $run.GetValueNames()) {
         if ($name -notmatch $pat) { continue }
-        if (-not (Test-Path $s[1])) { New-Item $s[1] -Force | Out-Null }
         # Same flag the Task Manager writes: first byte 3 = disabled.
-        Set-ItemProperty $s[1] -Name $name -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
+        Set-Reg $s[1] $name ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) Binary
         "Desativado na inicialização: $name"; $n++
     }
 }
@@ -94,8 +93,7 @@ if ($n -eq 0) { 'Nenhum app conhecido encontrado na inicialização' } else { "$
         desc: "Reduz o envio de dados de diagnóstico e desativa os serviços de telemetria (DiagTrack, dmwappushservice).",
         rec: true,
         ps: r#"
-New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Force | Out-Null
-Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name AllowTelemetry -Value 0 -Type DWord
+Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' AllowTelemetry 0 DWord
 foreach ($s in 'DiagTrack', 'dmwappushservice') {
     Stop-Service $s -Force -ErrorAction SilentlyContinue
     Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
@@ -116,10 +114,8 @@ foreach ($s in 'Fax', 'MapsBroker', 'RetailDemo', 'XblGameSave', 'XboxNetApiSvc'
         "Serviço desativado: $s"
     }
 }
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications'
-New-Item $k -Force | Out-Null; Set-ItemProperty $k -Name GlobalUserDisabled -Value 1 -Type DWord
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search'
-New-Item $k -Force | Out-Null; Set-ItemProperty $k -Name BackgroundAppGlobalToggle -Value 0 -Type DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' GlobalUserDisabled 1 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' BackgroundAppGlobalToggle 0 DWord
 'Apps da Loja impedidos de rodar em segundo plano'
 "#,
     },
@@ -156,12 +152,11 @@ powercfg /setactive $g
         desc: "Desliga animações de janelas e da barra de tarefas, transparência e Aero Peek. A suavização de fontes continua. Vale ao entrar de novo na conta.",
         rec: false,
         ps: r#"
-New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Force | Out-Null
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name VisualFXSetting -Value 3 -Type DWord
-Set-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name MinAnimate -Value '0'
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name TaskbarAnimations -Value 0 -Type DWord
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name EnableTransparency -Value 0 -Type DWord
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\DWM' -Name EnableAeroPeek -Value 0 -Type DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' VisualFXSetting 3 DWord
+Set-Reg 'HKCU:\Control Panel\Desktop\WindowMetrics' MinAnimate '0' String
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' TaskbarAnimations 0 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' EnableTransparency 0 DWord
+Set-Reg 'HKCU:\Software\Microsoft\Windows\DWM' EnableAeroPeek 0 DWord
 'Efeitos visuais ajustados para desempenho'
 "#,
     },
@@ -181,9 +176,8 @@ ipconfig /flushdns | Out-Null
         desc: "Reduz a espera para abrir menus (400 → 100 ms) e o atraso dos apps de inicialização após o login.",
         rec: true,
         ps: r#"
-Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name MenuShowDelay -Value '100'
-New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' -Force | Out-Null
-Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' -Name StartupDelayInMSec -Value 0 -Type DWord
+Set-Reg 'HKCU:\Control Panel\Desktop' MenuShowDelay '100' String
+Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' StartupDelayInMSec 0 DWord
 'Atraso dos menus e da inicialização reduzido'
 "#,
     },
@@ -210,13 +204,68 @@ impl Default for Otimizar {
     }
 }
 
+/// What every step starts with.
+#[cfg(any(windows, test))]
+const PROLOGUE: &str = r#"$ErrorActionPreference='SilentlyContinue'
+$ProgressPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+# Writes a registry value, creating the key only if it's missing: on a key that exists, New-Item with Force erases it.
+function Set-Reg($key, $name, $value, $type) {
+    if (-not (Test-Path -Path $key)) { New-Item -Path $key -Force -ErrorAction Stop | Out-Null }
+    Set-ItemProperty -Path $key -Name $name -Value $value -Type $type -ErrorAction Stop
+}
+"#;
+
+#[cfg(any(windows, test))]
+fn script(ps: &str) -> String {
+    format!("{PROLOGUE}try {{\n{ps}\n}} catch {{ 'ERRO|' + $_.Exception.Message }}")
+}
+
+/// Regression: `New-Item -Force` on a registry key that exists erases it, with every value and subkey, before creating it
+/// again. And a refused `Set-ItemProperty` ended in "ajustado".
+#[test]
+fn registry_tweaks_keep_what_was_there() {
+    for (title, ps) in TWEAKS.iter().map(|t| (t.title, t.ps)).chain([("Ponto de restauração", RESTORE)]) {
+        assert!(!ps.contains("New-Item "), "{title}: creates a key by itself");
+        assert!(!ps.contains("Set-ItemProperty "), "{title}: a refused value wouldn't show");
+        assert!(script(ps).starts_with(PROLOGUE));
+    }
+    let helper = PROLOGUE.split_once("function Set-Reg(").expect("no helper").1;
+    let create = helper.split_once("if (-not (Test-Path -Path $key)) { New-Item -Path $key -Force -ErrorAction Stop").expect("creates without looking").1;
+    assert!(create.contains("Set-ItemProperty -Path $key ") && create.matches("-ErrorAction Stop").count() == 1);
+    assert_eq!(PROLOGUE.matches("New-Item -").count(), 1);
+}
+
+/// Regression: "Teams" turned off the one used at work (the personal one doesn't start from this key), and "Zoom" turned
+/// off ZoomText, the screen magnifier of people with low vision. "Steam" is also in the middle of "MSTeams".
+#[test]
+fn startup_tweak_spares_work_and_accessibility() {
+    let t = TWEAKS.iter().find(|t| t.title == "Apps desnecessários na inicialização").unwrap();
+    let pat = t.ps.split_once("$pat = '").unwrap().1.split_once('\'').unwrap().0;
+    // PowerShell's -match for what this list uses: "|", "\." and "\bword\b", ignoring case.
+    let disabled = |name: &str| {
+        let name = name.to_lowercase();
+        pat.split('|').any(|p| {
+            let word = p.strip_prefix("\\b").and_then(|p| p.strip_suffix("\\b"));
+            let text = word.unwrap_or(p).replace("\\.", ".").to_lowercase();
+            assert!(!text.contains(['\\', '(', '[', '*', '+', '?', '^', '$']), "the test can't read {p}");
+            let part_of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            name.match_indices(&text).any(|(i, m)| word.is_none() || !part_of_word(name[..i].chars().last()) && !part_of_word(name[i + m.len()..].chars().next()))
+        })
+    };
+    for name in ["com.squirrel.Teams.Teams", "MSTeams", "ZoomText", "ZoomText 2024", "OriginalDriverTray"] {
+        assert!(!disabled(name), "{name}");
+    }
+    for name in ["Zoom", "Spotify", "Discord", "EADM", "Origin", "Steam", "Battle.net", "MicrosoftEdgeAutoLaunch_0A1B"] {
+        assert!(disabled(name), "{name}");
+    }
+    assert!(!t.desc.contains("Teams"));
+}
+
 /// Runs one PowerShell step; returns its output lines and whether it succeeded.
 #[cfg(windows)]
 fn step(ps: &str) -> (bool, Vec<String>) {
-    let script = format!(
-        "$ErrorActionPreference='SilentlyContinue'\n$ProgressPreference='SilentlyContinue'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\ntry {{\n{ps}\n}} catch {{ 'ERRO|' + $_.Exception.Message }}"
-    );
-    let text = super::run_ps(&script).unwrap_or_else(|| "ERRO|O PowerShell não respondeu".into());
+    let text = super::run_ps(&script(ps)).unwrap_or_else(|| "ERRO|O PowerShell não respondeu".into());
     let lines: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let ok = !lines.iter().any(|l| l.starts_with("ERRO|"));
     (ok, lines.into_iter().map(|l| l.trim_start_matches("ERRO|").to_string()).collect())
