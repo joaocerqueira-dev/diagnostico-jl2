@@ -1,4 +1,4 @@
-//! Backup before formatting: user folders → a folder mirror or .zip on another drive, or to the cloud with rclone.
+//! Backup be(0..z.len()).filter_map(|i| z.by_index(i).ok().filter(|f| f.is_dir()).map(|f| f.enclosed_name().unwrap().to_string_lossy().replace('\\', "/"))).collect()ore formatting: user folders → a folder mirror or .zip on another drive, or to the cloud with rclone.
 use super::tema;
 use super::usb::{free_space, gb, lk};
 use eframe::egui::{self, RichText};
@@ -41,7 +41,7 @@ impl Folder {
                     let mut g = lk(&s);
                     (g.files, g.bytes) = (files, bytes);
                 }
-            }, &mut |_, _| {});
+            }, &mut |_| {}, &mut |_, _| {});
             *lk(&s) = Scan { files, bytes, done: true };
         });
         Self { name, path, on: true, custom, scan }
@@ -143,7 +143,7 @@ fn in_backup(link: &Path, sources: &[PathBuf]) -> bool {
 
 /// Walks `root` without following links; calls `file` for each regular file and `fail` for everything left out,
 /// except links to what `sources` already saves.
-fn walk(root: &Path, sources: &[PathBuf], stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), fail: &mut dyn FnMut(&Path, String)) {
+fn walk(root: &Path, sources: &[PathBuf], stop: &AtomicBool, file: &mut dyn FnMut(&Path, u64), empty: &mut dyn FnMut(&Path), fail: &mut dyn FnMut(&Path, String)) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if stop.load(Relaxed) {
@@ -156,7 +156,9 @@ fn walk(root: &Path, sources: &[PathBuf], stop: &AtomicBool, file: &mut dyn FnMu
                 continue;
             }
         };
+        let mut nothing = true;
         for ent in rd {
+            nothing = false;
             let p = match ent {
                 Ok(e) => e.path(),
                 Err(e) => {
@@ -181,6 +183,9 @@ fn walk(root: &Path, sources: &[PathBuf], stop: &AtomicBool, file: &mut dyn FnMu
             } else {
                 fail(&p, "tipo de arquivo que não pode ser copiado".into());
             }
+        }
+        if nothing {
+            empty(&dir);
         }
     }
 }
@@ -604,6 +609,8 @@ struct Job {
     saved_bytes: u64,
     total_files: u64,
     skipped: Vec<(String, String)>,
+    /// Empty folders the cloud didn't get: rclone only sends files.
+    empty: Vec<String>,
     finished: bool,
     error: Option<String>,
     /// Where the backup is. Empty while nothing would be left there (a .zip still being written).
@@ -692,9 +699,14 @@ fn remove_empty(dir: &Path) {
 /// Free space required beyond the size of the files.
 const MARGIN: u64 = 200 << 20;
 
-/// `gb`, but in MB below 1 GB.
+/// `gb`, but in MB below 1 GB and in KB below 1 MB.
 fn size(b: u64) -> String {
-    if b < 1 << 30 { format!("{:.0} MB", b as f64 / 1_048_576.0) } else { gb(b) }
+    match b {
+        0 => "0 KB".into(),
+        1..0x10_0000 => format!("{} KB", b.div_ceil(1024)),
+        0x10_0000..0x4000_0000 => format!("{:.0} MB", b as f64 / 1_048_576.0),
+        _ => gb(b),
+    }
 }
 
 /// What a backup of `bytes` needs at the destination, in words.
@@ -774,8 +786,14 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
         let mut written = 0u64;
         let res = (|| -> Result<(), String> {
             for (name, src) in &plan.sources {
-                let mut files = Vec::new();
-                walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
+                let (mut files, mut empty) = (Vec::new(), Vec::new());
+                walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p| empty.push(p.to_path_buf()), &mut |p, w| skip(p, w));
+                for p in empty {
+                    let rel = p.strip_prefix(src).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    let opt = zip_time(&p).map_or(zip::write::SimpleFileOptions::default(), |t| zip::write::SimpleFileOptions::default().last_modified_time(t));
+                    z.add_directory(format!("{name}/{rel}").trim_end_matches('/'), opt).map_err(|e| format!("Erro no arquivo .zip: {e}"))?;
+                    written += 1;
+                }
                 for (p, len) in files {
                     if stop.load(Relaxed) {
                         return Err(CANCELED.into());
@@ -821,7 +839,7 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             f.into_inner().map_err(|e| format!("Erro ao gravar no destino: {e}"))?.sync_all().map_err(|e| e.to_string())?;
             let check = zip::ZipArchive::new(std::fs::File::open(&tmp).map_err(|e| e.to_string())?).map_err(|e| format!("O .zip gerado não abriu na verificação: {e}"))?;
             if check.len() as u64 != written {
-                return Err(format!("Verificação falhou: o .zip tem {} arquivos, eram esperados {written}.", check.len()));
+                return Err(format!("Verificação falhou: o .zip tem {} itens, eram esperados {written}.", check.len()));
             }
             // Also covers a cancel while the folders were being listed: the list is short, not the whole backup.
             if stop.load(Relaxed) { Err(CANCELED.into()) } else { Ok(()) }
@@ -846,8 +864,13 @@ fn run_local(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             format!("{CANCELED} {}", if lk(job).done_files == 0 { "Nada ficou no destino." } else { "O que já foi copiado ficou no destino." })
         };
         for (name, src) in &plan.sources {
-            let mut files = Vec::new();
-            walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p, w| skip(p, w));
+            let (mut files, mut empty) = (Vec::new(), Vec::new());
+            walk(src, &real_sources, stop, &mut |p, len| files.push((p.to_path_buf(), len)), &mut |p| empty.push(p.to_path_buf()), &mut |p, w| skip(p, w));
+            for p in empty {
+                if let Err(e) = std::fs::create_dir_all(root.join(name).join(p.strip_prefix(src).unwrap_or(&p))) {
+                    skip(&p, format!("a pasta vazia não pôde ser criada: {e}"));
+                }
+            }
             for (p, len) in files {
                 if stop.load(Relaxed) {
                     return Err(canceled());
@@ -1061,7 +1084,7 @@ fn run_cloud(plan: &Plan, job: &Arc<Mutex<Job>>, stop: &AtomicBool, ctx: &egui::
             size += l;
             let parts: Vec<_> = p.strip_prefix(src).unwrap_or(p).components().map(|c| c.as_os_str().to_string_lossy()).collect();
             up.pending.insert(parts.join("/"), l);
-        }, &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
+        }, &mut |p| lk(job).empty.push(p.display().to_string()), &mut |p, w| lk(job).skipped.push((p.display().to_string(), w)));
         let mut attempt = 0;
         loop {
             if stop.load(Relaxed) {
@@ -1142,7 +1165,7 @@ fn report(j: &Job, sources: &[(String, PathBuf)]) -> String {
         super::now(),
         j.dest,
         fmt_n(files),
-        gb(bytes),
+        size(bytes),
         j.skipped.len()
     );
     s += "\nDE ONDE VEIO CADA PASTA (caminho original -> pasta no backup):\n";
@@ -1153,6 +1176,12 @@ fn report(j: &Job, sources: &[(String, PathBuf)]) -> String {
         s += "\nARQUIVOS NÃO COPIADOS (confira antes de formatar):\n";
         for (p, why) in &j.skipped {
             s += &format!("- {p}  ->  {why}\n");
+        }
+    }
+    if !j.empty.is_empty() {
+        s += "\nPASTAS VAZIAS QUE NÃO VÃO PARA A NUVEM (crie de novo, se precisar):\n";
+        for p in &j.empty {
+            s += &format!("- {p}\n");
         }
     }
     s
@@ -1350,7 +1379,7 @@ impl Backup {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&f.name).family(tema::semi()));
                             let s = lk(&f.scan);
-                            let txt = if s.done { format!("{} · {} arquivos", gb(s.bytes), fmt_n(s.files)) } else { format!("calculando... {}", gb(s.bytes)) };
+                            let txt = if s.done { format!("{} · {} arquivos", size(s.bytes), fmt_n(s.files)) } else { format!("calculando... {}", size(s.bytes)) };
                             ui.label(RichText::new(txt).size(13.0).color(if s.done { p.accent_text } else { p.muted }));
                         });
                         ui.add(egui::Label::new(RichText::new(f.path.display().to_string()).size(12.0).color(p.muted)).truncate());
@@ -1377,7 +1406,7 @@ impl Backup {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Total selecionado").color(p.muted));
-                ui.label(RichText::new(format!("{} · {} arquivos{}", gb(bytes), fmt_n(files), if scanned { "" } else { " (calculando)" })).family(tema::bold()));
+                ui.label(RichText::new(format!("{} · {} arquivos{}", size(bytes), fmt_n(files), if scanned { "" } else { " (calculando)" })).family(tema::bold()));
             });
         });
     }
@@ -1548,7 +1577,7 @@ impl Backup {
                 let speed = j.done_bytes as f64 / secs;
                 let eta = if speed > 0.0 { (j.total_bytes.saturating_sub(j.done_bytes)) as f64 / speed } else { 0.0 };
                 let hms = |s: f64| format!("{}:{:02}:{:02}", s as u64 / 3600, s as u64 % 3600 / 60, s as u64 % 60);
-                ui.label(RichText::new(format!("{} de {} · {} de {} arquivos · {:.1} MB/s · {} decorrido · faltam ~{}", gb(j.done_bytes), gb(j.total_bytes), fmt_n(j.done_files), fmt_n(j.total_files), speed / 1_048_576.0, hms(secs), hms(eta))).size(13.0).color(p.muted));
+                ui.label(RichText::new(format!("{} de {} · {} de {} arquivos · {:.1} MB/s · {} decorrido · faltam ~{}", size(j.done_bytes), size(j.total_bytes), fmt_n(j.done_files), fmt_n(j.total_files), speed / 1_048_576.0, hms(secs), hms(eta))).size(13.0).color(p.muted));
                 ui.add(egui::Label::new(RichText::new(&j.current).monospace().size(12.0).color(p.muted)).truncate());
                 return;
             }
@@ -1571,7 +1600,7 @@ impl Backup {
             egui::Grid::new("bk-sum").num_columns(2).spacing([20.0, 8.0]).show(ui, |ui| {
                 for (k, v) in [
                     ("Arquivos salvos", fmt_n(files)),
-                    ("Tamanho", gb(bytes)),
+                    ("Tamanho", size(bytes)),
                     ("Destino", if nothing { "-".into() } else { j.dest.clone() }),
                     ("Não copiados", fmt_n(j.skipped.len() as u64)),
                 ] {
@@ -1829,7 +1858,7 @@ fn canceled_local_backup_ends_as_canceled() {
         b.cancel();
         wait(&|j| j.finished);
         let mut left = vec![];
-        walk(&dst, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_, _| {});
+        walk(&dst, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_| {}, &mut |_, _| {});
         let j = lk(&job);
         assert!(j.error.as_ref().unwrap().starts_with("Backup cancelado. "), "{:?}", j.error);
         assert_eq!((left, j.done_files, &j.report), (Vec::<PathBuf>::new(), 0, &None), "zip={zip}");
@@ -1885,6 +1914,51 @@ fn a_backup_never_replaces_another() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Regression: empty folders were left out, and nothing said so: what came back wasn't what the person had.
+#[test]
+fn empty_folders_are_kept() {
+    let root = std::env::temp_dir().join(format!("jl2-bk-empty-{}", std::process::id()));
+    let (docs, nothing) = (root.join("Docs"), root.join("Nada"));
+    for d in [&docs.join("vazia ção"), &docs.join("a/b/c"), &docs.join("cheia"), &nothing] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(docs.join("cheia/1.txt"), "x").unwrap();
+    for zip in [false, true] {
+        let folders = vec![Folder::new("Docs".into(), docs.clone(), true), Folder::new("Nada".into(), nothing.clone(), true)];
+        let j = run_backup(folders, &root.join(format!("dst-{zip}")), zip);
+        assert_eq!((&j.error, j.done_files, j.skipped.len(), j.empty.len()), (&None, 1, 0, 0), "zip={zip}");
+        let wanted = ["Docs/a/b/c", "Docs/vazia ção", "Nada"];
+        if zip {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(&j.dest).unwrap()).unwrap();
+            let mut dirs = vec![];
+            for i in 0..z.len() {
+                let f = z.by_index(i).unwrap();
+                if f.is_dir() {
+                    dirs.push(f.enclosed_name().unwrap().to_string_lossy().replace('\\', "/"));
+                }
+            }
+            dirs.sort();
+            assert_eq!(dirs, wanted);
+        } else {
+            for d in wanted {
+                assert_eq!(std::fs::read_dir(Path::new(&j.dest).join(d)).unwrap().count(), 0, "{d}");
+            }
+        }
+        assert_eq!(saved_text(&j.dest, "Docs/cheia/1.txt"), "x");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    // The cloud doesn't get them, and the report says which.
+    let text = |empty: &[&str]| report(&Job { empty: empty.iter().map(|e| e.to_string()).collect(), ..Default::default() }, &[]);
+    assert!(text(&["C:\\Docs\\vazia"]).contains("NÃO VÃO PARA A NUVEM") && text(&["C:\\Docs\\vazia"]).ends_with("- C:\\Docs\\vazia\n"));
+    assert!(!text(&[]).contains("PASTAS VAZIAS"));
+}
+
+/// Regression: a small backup said "0.0 GB", as if nothing had been saved.
+#[test]
+fn small_sizes_are_not_zero() {
+    assert_eq!([0, 1, 1025, 1 << 20, 30 << 20, (1 << 30) - 1, 1 << 30, 3 << 29].map(size), ["0 KB", "1 KB", "2 KB", "1 MB", "30 MB", "1024 MB", "1.0 GB", "1.5 GB"]);
 }
 
 /// Two programs at the same time: the name is taken by creating it, not by looking first.
@@ -1962,7 +2036,7 @@ fn canceled_backup_shows_what_was_left_and_keeps_the_earlier_one() {
     let folders = || vec![Folder::new("Docs".into(), small.clone(), true), Folder::new("Big".into(), big.clone(), true)];
     let files = |dir: &Path| {
         let mut left = vec![];
-        walk(dir, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_, _| {});
+        walk(dir, &[], &AtomicBool::new(false), &mut |p, _| left.push(p.to_path_buf()), &mut |_| {}, &mut |_, _| {});
         left.sort();
         left
     };
@@ -1991,7 +2065,7 @@ fn canceled_backup_shows_what_was_left_and_keeps_the_earlier_one() {
         assert_eq!(new.len(), if zip { 0 } else { 1 }, "zip={zip}: {new:?}");
         let texts = super::usb::screen_texts(|ui| b.ui(ui));
         assert!(texts.contains("Backup cancelado."), "{texts}");
-        assert!(texts.contains(&format!("Arquivos salvos\n{}\nTamanho\n0.0 GB\n", new.len())), "zip={zip}: {texts}");
+        assert!(texts.contains(&format!("Arquivos salvos\n{}\nTamanho\n{} KB\n", new.len(), new.len().min(1))), "zip={zip}: {texts}");
         assert_eq!(texts.contains("Destino\n-\n"), zip, "{texts}");
     }
     let _ = std::fs::remove_dir_all(&root);
@@ -2010,7 +2084,7 @@ fn report_size_is_what_was_copied() {
         let job = Arc::new(Mutex::new(Job { total_bytes: 1 << 30, ..Default::default() }));
         run_local(&plan, &job, &AtomicBool::new(false), &egui::Context::default()).unwrap();
         let report = std::fs::read_to_string(lk(&job).report.as_ref().unwrap()).unwrap();
-        assert!(report.contains("Tamanho total: 0.0 GB\n"), "zip={zip}: {report}");
+        assert!(report.contains("Tamanho total: 1 KB\n"), "zip={zip}: {report}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
