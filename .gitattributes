@@ -1,0 +1,6 @@
+# The same line endings on every computer, and in GitHub's ZIP: some tests look for whole passages of the scripts,
+# and cmd.exe may lose its place in a .bat that ends its lines like a Mac.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.ttf binary

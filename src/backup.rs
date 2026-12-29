@@ -2136,7 +2136,9 @@ fn stale_auth_process_is_killed_and_port_check_works() {
     assert!(std::net::TcpListener::bind(l.local_addr().unwrap()).is_err());
     drop(l);
     // stop_auth kills and reaps whatever sign-in process is tracked.
-    *lk(&AUTH) = Some(Command::new("sleep").arg("30").spawn().unwrap());
+    // Something that takes long and asks nothing; Windows has no "sleep".
+    let (program, args) = if cfg!(windows) { ("ping", &["-n", "30", "127.0.0.1"][..]) } else { ("sleep", &["30"][..]) };
+    *lk(&AUTH) = Some(Command::new(program).args(args).stdout(std::process::Stdio::null()).spawn().unwrap());
     stop_auth();
     assert!(lk(&AUTH).is_none());
     assert!(AUTH_CANCEL.load(Relaxed));
