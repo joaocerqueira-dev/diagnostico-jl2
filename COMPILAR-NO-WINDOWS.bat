@@ -7,16 +7,10 @@ echo   Gerando o programa Ficha Tecnica (.exe)
 echo ============================================
 echo.
 
-where cargo >nul 2>nul
-if errorlevel 1 (
-    echo O compilador Rust nao esta instalado. Instalando agora...
-    echo (pode pedir confirmacao e levar alguns minutos)
-    winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements
-    if errorlevel 1 goto erro_rust
-    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-    set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-    rustup default stable
-)
+echo Conferindo o compilador (o que faltar e instalado sozinho)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0preparar-compilador.ps1"
+if errorlevel 1 goto erro_rust
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 
 echo Compilando... (a primeira vez demora alguns minutos)
 cargo build --release
@@ -31,7 +25,7 @@ pause
 exit /b 0
 
 :erro_rust
-echo Nao foi possivel instalar o Rust automaticamente.
+echo Nao foi possivel instalar o compilador automaticamente (veja o motivo acima).
 echo Instale manualmente em https://rustup.rs e rode este arquivo de novo.
 pause
 exit /b 1

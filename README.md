@@ -71,7 +71,7 @@ Programa para Windows que, ao ser aberto, analisa o computador e monta uma **fic
 ## Como gerar o programa (Windows)
 
 1. Baixe este repositório: botão **Code → Download ZIP**, depois extraia a pasta.
-2. Dê dois cliques em **`COMPILAR-NO-WINDOWS.bat`**. Se o compilador Rust não estiver instalado, o script instala sozinho; a primeira vez leva alguns minutos.
+2. Dê dois cliques em **`COMPILAR-NO-WINDOWS.bat`**. Se o compilador (Rust e Build Tools da Microsoft) não estiver instalado, o script instala sozinho; a primeira vez leva alguns minutos.
 3. Ao terminar, o arquivo **`Ficha Tecnica.exe`** aparece na pasta.
 
 Quem já tem o Rust instalado pode compilar direto:
@@ -105,6 +105,7 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 | `src/backup.rs` | Backup antes de formatar (local e nuvem) |
 | `src/teste.rs`, `src/temperatura.ps1` | Teste de desempenho e leitura de temperatura |
 | `src/coletar.ps1` | Coleta das informações no Windows |
+| `preparar-compilador.ps1` | Instala o que faltar para compilar (usado pelos `COMPILAR-*.bat`) |
 | `src/otimizar.rs` | Otimização do Windows |
 | `src/usb.rs`, `src/usb_*.ps1` | Download de ISO e pendrive bootável |
 | `src/tema.rs` | Design system (cores, fontes, componentes) |
