@@ -659,7 +659,17 @@ fn claim<T>(base: &str, mut create: impl FnMut(&str) -> std::io::Result<T>) -> s
 /// no finished backup has it (a finished one has already given up its temporary file).
 fn claim_zip(dest: &Path, name: &str) -> std::io::Result<std::fs::File> {
     let tmp = dest.join(format!("{name}.zip.parcial"));
-    let f = std::fs::File::create_new(&tmp)?;
+    // For a moment after somebody renames or erases a file, Windows denies its name instead of saying whether it exists.
+    let mut tries = 0;
+    let f = loop {
+        match std::fs::File::create_new(&tmp) {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 25 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => break r?,
+        }
+    };
     let taken = [".zip", " - relatório.txt"].iter().try_fold(false, |t, end| Ok(t || dest.join(format!("{name}{end}")).try_exists()?));
     if let Ok(false) = taken {
         return Ok(f);

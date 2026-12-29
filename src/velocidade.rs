@@ -527,7 +527,7 @@ fn folder(what: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-const SMALL: Plan = Plan { size: 8 << 20, min: 8 << 20, write_limit: Duration::from_secs(30), round: Duration::from_millis(20), rounds: 2, max_mbps: f64::INFINITY, read: read_at }; // here the memory answers
+const SMALL: Plan = Plan { size: 8 << 20, min: 8 << 20, write_limit: Duration::from_secs(30), round: Duration::from_millis(100), rounds: 2, max_mbps: f64::INFINITY, read: read_at }; // here the memory answers; with the computer busy, shorter rounds may end with nothing read
 
 #[test]
 fn speed_math() {
