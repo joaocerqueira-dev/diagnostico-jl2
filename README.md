@@ -104,6 +104,7 @@ O que muda no Windows 7, que não tem alguns comandos do Windows 8 em diante:
 | `src/saude.rs`, `src/saude.ps1` | Saúde do disco |
 | `src/backup.rs` | Backup antes de formatar (local e nuvem) |
 | `src/teste.rs`, `src/temperatura.ps1` | Teste de desempenho e leitura de temperatura |
+| `src/sensor.rs` | Instalação do leitor de temperatura |
 | `src/coletar.ps1` | Coleta das informações no Windows |
 | `preparar-compilador.ps1` | Instala o que faltar para compilar (usado pelos `COMPILAR-*.bat`) |
 | `src/otimizar.rs` | Otimização do Windows |

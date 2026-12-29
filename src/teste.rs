@@ -321,20 +321,14 @@ fn driver_error() -> Option<i32> {
 /// What the person reads after the installer, from its answer and from what a new reader read: the message, and why there is
 /// still no temperature. "Instalado" only with the processor's temperature in hand.
 #[cfg(any(windows, test))]
-fn installed(out: &str, read: Result<(f32, String), String>) -> (String, String) {
-    let answer = out.lines().rev().find_map(|l| l.trim().split_once('|'));
-    let error = match answer {
-        Some(("OK", _)) => None,
-        Some(("ERRO", e)) => Some(e),
-        _ => Some("Não foi possível instalar o leitor (sem resposta)."),
-    };
-    match (error, read) {
+fn installed(installer: &Result<bool, String>, read: Result<(f32, String), String>) -> (String, String) {
+    match (installer.as_ref().err(), read) {
         (None, Ok((t, src))) => (format!("Instalado. Processador agora: {t:.0} °C {}. Rode o teste novamente.", src.trim_start_matches("sensor do processador ")), String::new()),
         (Some(e), Ok((t, _))) => (format!("{e} Mesmo assim, o processador foi lido agora: {t:.0} °C."), String::new()),
-        (Some(e), Err(why)) => (e.into(), why),
+        (Some(e), Err(why)) => (e.clone(), why),
         (None, Err(why)) => (
             "O leitor foi baixado, mas ainda não lê o processador.".into(),
-            if answer == Some(("OK", "REINICIAR")) { "Reinicie o computador para terminar de instalar o driver PawnIO e rode o teste novamente.".into() } else { why },
+            if *installer == Ok(true) { "Reinicie o computador para terminar de instalar o driver PawnIO e rode o teste novamente.".into() } else { why },
         ),
     }
 }
@@ -462,17 +456,16 @@ fn installed_means_the_processor_was_read() {
     assert!(said(lib, None).starts_with("O leitor de temperatura não respondeu."));
     assert!(why(&Reader { ended: true, ..reader(&format!("{lib}t|CPU Package|50.0\r\n.\r\n")) }, || None).starts_with("O leitor de temperatura não respondeu."));
 
-    let ok = |out: &str| installed(out, Ok((47.4, "sensor do processador (CPU Package)".into())));
-    let no = |out: &str| installed(out, Err("Falta o driver PawnIO.".into()));
-    for out in ["OK|\r\n", "OK|REINICIAR\r\n"] {
-        assert_eq!(ok(out), ("Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.".into(), String::new()));
-        assert!(!no(out).0.contains("Instalado"));
+    let ok = |out: Result<bool, String>| installed(&out, Ok((47.4, "sensor do processador (CPU Package)".into())));
+    let no = |out: Result<bool, String>| installed(&out, Err("Falta o driver PawnIO.".into()));
+    for restart in [false, true] {
+        assert_eq!(ok(Ok(restart)), ("Instalado. Processador agora: 47 °C (CPU Package). Rode o teste novamente.".into(), String::new()));
+        assert!(!no(Ok(restart)).0.contains("Instalado"));
     }
-    assert_eq!(no("OK|\r\n").1, "Falta o driver PawnIO.");
-    assert!(no("OK|REINICIAR\r\n").1.starts_with("Reinicie o computador"));
-    assert_eq!(no("ERRO|Não foi possível instalar o leitor: sem rede\r\n"), ("Não foi possível instalar o leitor: sem rede".into(), "Falta o driver PawnIO.".into()));
-    assert_eq!(ok("ERRO|Sem rede.\r\n"), ("Sem rede. Mesmo assim, o processador foi lido agora: 47 °C.".into(), String::new()));
-    assert!(no("").0.contains("sem resposta"));
+    assert_eq!(no(Ok(false)).1, "Falta o driver PawnIO.");
+    assert!(no(Ok(true)).1.starts_with("Reinicie o computador"));
+    assert_eq!(no(Err("Não foi possível instalar o leitor: sem rede".into())), ("Não foi possível instalar o leitor: sem rede".into(), "Falta o driver PawnIO.".into()));
+    assert_eq!(ok(Err("Sem rede.".into())), ("Sem rede. Mesmo assim, o processador foi lido agora: 47 °C.".into(), String::new()));
 }
 
 /// Each round stands alone, and only counts when it is whole.
@@ -555,7 +548,7 @@ impl Thermo {
     }
     /// Opens a new reader, as the next test will, and tries to read the processor.
     #[cfg(windows)]
-    fn check(installer: &str, computer: &str) -> Checked {
+    fn check(installer: &Result<bool, String>, computer: &str) -> Checked {
         let mut thermo = Self::new();
         wait_reader(&AtomicBool::new(false), 2 * OPENING, || thermo.ready());
         let read = thermo.read();
@@ -1171,7 +1164,7 @@ impl Teste {
         use std::sync::mpsc::TryRecvError;
         match self.install_rx.as_ref().map(|rx| rx.try_recv()) {
             None | Some(Err(TryRecvError::Empty)) => return,
-            Some(Err(TryRecvError::Disconnected)) => self.install_msg = "Não foi possível instalar o leitor (sem resposta).".into(),
+            Some(Err(TryRecvError::Disconnected)) => self.install_msg = "Não foi possível instalar o leitor: o programa falhou no meio. Tente de novo.".into(),
             Some(Ok(c)) => {
                 self.install_msg = c.msg;
                 let mut s = self.shared.lock().unwrap();
@@ -1281,22 +1274,38 @@ impl Teste {
             });
             ui.add_space(14.0);
 
-            let w = (ui.available_width() - 14.0 * 3.0) / 4.0;
+            // Side by side when their titles fit; otherwise, two by two.
+            let columns = if ui.available_width() >= 4.0 * 240.0 + 3.0 * 14.0 { 4 } else { 2 };
+            let w = (ui.available_width() - 14.0 * (columns - 1) as f32) / columns as f32;
             let (score, score_sub) = score(&sh);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let t = |o: Option<f32>| o.map(|t| format!("{t:.0} °C")).unwrap_or("—".into());
-                tema::tile(ui, "thermometer", "Temperatura agora", &t(cur.and_then(|s| s.temp)), &sh.source, w);
-                tema::tile(ui, "flame", "Temperatura máxima", &t(max_temp), verdict(&sh).unwrap_or(""), w);
-                tema::tile(ui, "cpu", "Uso do processador", &cur.map(|s| format!("{:.0}%", s.cpu)).unwrap_or("—".into()), &cur.and_then(|s| s.clock).filter(|_| clock_moves(&sh)).map(|c| format!("a {c:.0}% da frequência base")).unwrap_or_default(), w);
-                tema::tile(ui, "trophy", "Pontuação", &score, score_sub, w);
-            });
+            let t = |o: Option<f32>| o.map(|t| format!("{t:.0} °C")).unwrap_or("—".into());
+            let tiles: [(&str, &str, String, String); 4] = [
+                ("thermometer", "Temperatura agora", t(cur.and_then(|s| s.temp)), sh.source.clone()),
+                ("flame", "Temperatura máxima", t(max_temp), verdict(&sh).unwrap_or("").into()),
+                ("cpu", "Uso do processador", cur.map(|s| format!("{:.0}%", s.cpu)).unwrap_or("—".into()), cur.and_then(|s| s.clock).filter(|_| clock_moves(&sh)).map(|c| format!("a {c:.0}% da frequência base")).unwrap_or_default()),
+                ("trophy", "Pontuação", score, score_sub.into()),
+            ];
+            for (n, row) in tiles.chunks(columns).enumerate() {
+                if n > 0 {
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    for (icon, title, value, sub) in row {
+                        tema::tile(ui, icon, title, value, sub, w);
+                    }
+                });
+            }
             ui.add_space(14.0);
 
             tema::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Temperatura e uso ao longo do teste").size(16.0).family(tema::bold()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("● uso do processador (%)").size(12.0).color(tema::c().accent));
+                        ui.label(egui::RichText::new("● temperatura (°C)").size(12.0).color(tema::c().danger));
+                    });
                 });
                 ui.add_space(8.0);
                 chart(ui, &sh.samples);
@@ -1367,8 +1376,7 @@ impl Teste {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (ctx, computer) = (ui.ctx().clone(), self.shared.lock().unwrap().computer.clone());
                 std::thread::spawn(move || {
-                    let out = super::run_ps(include_str!("instalar_sensor.ps1")).unwrap_or_default();
-                    let _ = tx.send(Thermo::check(&out, &computer));
+                    let _ = tx.send(Thermo::check(&super::sensor::install(), &computer));
                     ctx.request_repaint();
                 });
                 self.install_rx = Some(rx);
@@ -1385,97 +1393,67 @@ impl Teste {
     }
 }
 
-/// Temperature (red, 20-110 °C) and CPU use (blue, 0-100%) over time.
+/// The lines across the chart: temperature on the left, use of the processor on the right.
+const GRID: [(f32, f32); 4] = [(30.0, 25.0), (60.0, 50.0), (90.0, 75.0), (TOP_C, 100.0)];
+const TOP_C: f32 = 120.0;
+
+/// Temperature (red, 0-120 °C) and CPU use (blue, 0-100%) over time, each with its own scale.
 fn chart(ui: &mut egui::Ui, s: &[Sample]) {
     use super::tema;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 240.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 10.0, tema::c().surface2);
     let tmax = s.last().map(|x| x.t).unwrap_or(1.0).max(10.0);
-    let x = |t: f32| rect.left() + 8.0 + (rect.width() - 16.0) * t / tmax;
-    let y = |v: f32| rect.bottom() - 8.0 - (rect.height() - 16.0) * v.clamp(0.0, 1.0);
-    for c in [40.0, 60.0, 80.0, 100.0] {
-        let yy = y((c - 20.0) / 90.0);
-        p.hline(rect.x_range(), yy, egui::Stroke::new(1.0, tema::c().border.gamma_multiply(0.7)));
-        p.text(egui::pos2(rect.left() + 6.0, yy - 2.0), egui::Align2::LEFT_BOTTOM, format!("{c:.0} °C"), egui::FontId::proportional(11.0), tema::c().muted);
+    // Room for the numbers, which the lines never cross.
+    let plot = egui::Rect::from_min_max(rect.min + egui::vec2(58.0, 16.0), rect.max - egui::vec2(52.0, 12.0));
+    let x = |t: f32| plot.left() + plot.width() * t / tmax;
+    let y = |v: f32| plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
+    for (temp, cpu) in GRID {
+        let yy = y(cpu / 100.0);
+        p.hline(plot.x_range(), yy, egui::Stroke::new(1.0, tema::c().border.gamma_multiply(0.7)));
+        let font = egui::FontId::proportional(11.0);
+        p.text(egui::pos2(plot.left() - 8.0, yy), egui::Align2::RIGHT_CENTER, format!("{temp:.0} °C"), font.clone(), tema::c().danger);
+        p.text(egui::pos2(plot.right() + 8.0, yy), egui::Align2::LEFT_CENTER, format!("{cpu:.0}%"), font, tema::c().accent);
     }
     let cpu: Vec<_> = s.iter().map(|q| egui::pos2(x(q.t), y(q.cpu / 100.0))).collect();
     p.add(egui::Shape::line(cpu, egui::Stroke::new(2.0, tema::c().accent.gamma_multiply(0.8))));
-    let temp: Vec<_> = s.iter().filter_map(|q| q.temp.map(|t| egui::pos2(x(q.t), y((t - 20.0) / 90.0)))).collect();
+    let temp: Vec<_> = s.iter().filter_map(|q| q.temp.map(|t| egui::pos2(x(q.t), y(t / TOP_C)))).collect();
     // Soft glow under the temperature line.
     for w in temp.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let base = rect.bottom() - 8.0;
+        let base = plot.bottom();
         p.add(egui::Shape::convex_polygon(vec![a, b, egui::pos2(b.x, base), egui::pos2(a.x, base)], tema::c().danger.gamma_multiply(0.10), egui::Stroke::NONE));
     }
     p.add(egui::Shape::line(temp, egui::Stroke::new(2.5, tema::c().danger)));
-    let f = egui::FontId::proportional(12.0);
-    p.text(rect.right_top() + egui::vec2(-12.0, 10.0), egui::Align2::RIGHT_TOP, "● uso do processador", f.clone(), tema::c().accent);
-    p.text(rect.right_top() + egui::vec2(-170.0, 10.0), egui::Align2::RIGHT_TOP, "● temperatura", f, tema::c().danger);
 }
 
-/// The installer runs what it downloads as administrator, so it only takes the exact files we tested.
+/// Regression: in a window that isn't maximized, the four tiles went out of it.
 #[test]
-fn installer_checks_before_it_runs() {
-    let s = include_str!("instalar_sensor.ps1");
-    let mut rest = s;
-    // In this order: how it downloads, the right Windows, signature, old version aside, copy (or bring it back), driver, answer.
-    for step in [
-        "Get-FileHash -Algorithm SHA256", "throw", "Is64BitProcess", "17763", "throw", "$env:ProgramFiles", "Get-AuthenticodeSignature", "-ne 'Valid'", "throw",
-        "Move-Item -Path $dest -Destination $velho", "Copy-Item ", "Move-Item -Path $velho -Destination $dest", "'-install', '-silent'", ".WaitForExit(180000)", "throw", "3010", "1072", "throw", "\"OK|", "\"ERRO|",
-    ] {
-        rest = rest.split_once(step).unwrap_or_else(|| panic!("fora do lugar: {step}")).1;
-    }
-    // Each check as it has to be: a wrong file, signature, Windows or exit code stops everything.
-    for line in [
-        "if ((Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $sha) { throw ",
-        "if (-not [Environment]::Is64BitProcess -or $build -lt 17763) { throw ",
-        "if (-not $tem -or $tem -lt [version]'2.2.0') {",
-        "if (\"$sig\" -ne 'Valid') { throw ",
-        "if (-not $p.WaitForExit(180000)) { throw ",
-        "if ($p.ExitCode -eq 3010) { $reiniciar = 'REINICIAR' }",
-        "elseif ($p.ExitCode -eq 1072) { throw ",
-        "elseif ($p.ExitCode -ne 0) { throw ",
-        "try { [IO.Directory]::Delete((Join-Path $env:LOCALAPPDATA 'FichaTecnica\\sensores'), $true) } catch { }",
-    ] {
-        assert_eq!(s.lines().filter(|l| l.trim_start().starts_with(line)).count(), 1, "{line}");
-    }
-    // One program runs, after its signature, and nobody kills it in the middle.
-    assert_eq!(s.matches("Start-Process").count(), 1);
-    assert!(s.find("-ne 'Valid') { throw").unwrap() < s.find("Start-Process").unwrap());
-    assert!(!s.contains("Kill(") && !s.contains("Stop-Process"));
-    // Fixed versions with their hashes (GitHub API). Nothing of "latest", winget or a folder other programs can write to.
-    for (file, sha) in [
-        ("https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip", "086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001"),
-        ("https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe", "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"),
-    ] {
-        let line = s.lines().find(|l| l.contains(file)).expect(file);
-        assert!(line.trim_start().starts_with("Download ") && line.contains(sha), "{line}");
-    }
-    assert_eq!(s.matches("Invoke-WebRequest").count(), 1);
-    for no in ["latest", "winget", "$env:TEMP"] {
-        assert!(!s.contains(no), "{no}");
+fn results_fit_in_the_window() {
+    for width in [900.0, 1160.0, 1366.0, 1920.0] {
+        let mut w = super::Window::new(2);
+        w.app.teste = Teste { shared: Arc::new(Mutex::new(Shared { source: "sensor do processador (CPU Package)".into(), ..after_stress(false) })), started: Some(Instant::now()), ..Default::default() };
+        let right = w.right_edge(width);
+        assert!(right > width / 2.0 && right <= width - 30.0, "text up to {right} of {width}");
     }
 }
 
-/// Regression: what the program loads as administrator was in a folder where any program of the person could write.
+/// Regression: the use of the processor was drawn on the scale of the temperature, and 100% looked like 110 °C.
 #[test]
-fn the_library_is_where_only_administrators_write() {
-    let (reader, installer) = (include_str!("temperatura.ps1"), include_str!("instalar_sensor.ps1"));
-    assert!(reader.contains("$dll = Join-Path $env:ProgramFiles 'FichaTecnica\\sensores\\LibreHardwareMonitorLib.dll'"));
-    assert!(installer.contains("$dest = Join-Path $env:ProgramFiles 'FichaTecnica\\sensores'"));
-    for line in reader.lines().chain(installer.lines()).filter(|l| ["LOCALAPPDATA", "APPDATA", "TEMP", "TMP"].iter().any(|v| l.to_uppercase().contains(&format!("$ENV:{v}")))) {
-        // Only to throw the old folder away.
-        assert!(line.contains("[IO.Directory]::Delete("), "{line}");
+fn each_line_of_the_chart_has_its_scale() {
+    for (temp, cpu) in GRID {
+        assert_eq!(temp / TOP_C, cpu / 100.0);
+    }
+    let texts = screen(after_stress(false));
+    for t in ["120 °C", "100%", "30 °C", "25%", "● temperatura (°C)", "● uso do processador (%)"] {
+        assert!(texts.lines().any(|l| l == t), "{t}: {texts}");
     }
 }
 
 /// Windows doesn't start a command line with more than 32,767 characters.
 #[test]
 fn scripts_fit_in_the_command_line() {
-    for s in [reader_script(), include_str!("instalar_sensor.ps1").to_string()] {
-        assert!(s.encode_utf16().count() * 8 / 3 < 32_000, "{}", &s[..40]);
-    }
+    assert!(reader_script().encode_utf16().count() * 8 / 3 < 32_000);
 }
 
 /// What the tab shows for this test.

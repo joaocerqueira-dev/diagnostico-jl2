@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(windows, test))]
 mod nvme;
+#[cfg(any(windows, test))]
+mod sensor;
 mod otimizar;
 mod pdf;
 mod saude;
@@ -683,7 +685,6 @@ fn lean_scripts_do_the_same() {
     assert_eq!(lean("# note\nif ($a) {\n    # note\n\n    'x #1'  # note\n}\n"), "if ($a) {\n'x #1'  # note\n}");
     let scripts = [
         include_str!("coletar.ps1"),
-        include_str!("instalar_sensor.ps1"),
         include_str!("saude.ps1"),
         include_str!("temperatura.ps1"),
         include_str!("usb_gravar.ps1"),
@@ -816,6 +817,20 @@ impl Window {
         self.frame(vec![]).into_iter().map(|(t, _)| t + "\n").collect()
     }
 
+    /// How far the texts go in a window of this width.
+    fn right_edge(&mut self, width: f32) -> f32 {
+        let mut right = 0.0;
+        for _ in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 780.0))), ..Default::default() };
+            let app = &mut self.app;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            right = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.rect.right() + t.pos.x) } else { None }).fold(0.0, f32::max);
+        }
+        right
+    }
+
     fn click(&mut self, label: &str) {
         self.texts();
         let pos = self.frame(vec![]).into_iter().rev().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no \"{label}\" on the screen")).1;
@@ -862,16 +877,7 @@ fn colours_dont_depend_on_the_theme_of_windows() {
 #[test]
 fn first_screens_fit_in_the_window() {
     for (tab, width) in [(1, 900.0), (1, 1160.0), (2, 900.0), (2, 1160.0)] {
-        let mut w = Window::new(tab);
-        let mut right = 0.0;
-        for _ in 0..4 {
-            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 780.0))), ..Default::default() };
-            let app = &mut w.app;
-            let mut frame = eframe::Frame::_new_kittest();
-            let mut out = w.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
-            out.textures_delta.clear();
-            right = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.rect.right() + t.pos.x) } else { None }).fold(0.0, f32::max);
-        }
+        let right = Window::new(tab).right_edge(width);
         assert!(right > width / 2.0 && right <= width - 30.0, "tab {tab}: text up to {right} of {width}");
     }
 }
